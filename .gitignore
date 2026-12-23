@@ -3,3 +3,10 @@ schemascope.exe
 *.o
 .vscode/
 __pycache__/
+fuzz-target
+fuzz-corpus/
+fuzz*.txt
+fuzz-crash.sql
+crash-*
+timeout-*
+oom-*

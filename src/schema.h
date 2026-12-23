@@ -79,6 +79,10 @@ int schema_file_is_database(const char *path);
  * memory. NULL after saying why. */
 sqlite3 *schema_open(const char *path);
 
+/* Run an SQL script into a database in memory, with `name` for its messages.
+ * The text is written to and put back. NULL after saying why. */
+sqlite3 *schema_open_script(const char *name, char *script);
+
 /* Read the schema of an open database; `path` is only used in messages.
  * Returns 0, or -1 after saying why. Tables, views, triggers and indexes come
  * sorted by name. */

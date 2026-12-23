@@ -121,6 +121,20 @@ static sqlite3 *open_database(const char *path)
     return db;
 }
 
+sqlite3 *schema_open_script(const char *name, char *script)
+{
+    sqlite3 *db = NULL;
+    if (sqlite3_open(":memory:", &db) != SQLITE_OK) {
+        fprintf(stderr, "schemascope: %s\n", sqlite3_errmsg(db));
+    } else {
+        db_harden(db);
+        if (run_script(db, name, script) == 0)
+            return db;
+    }
+    sqlite3_close(db);
+    return NULL;
+}
+
 /* An SQL script becomes a database that lives only in memory. */
 static sqlite3 *open_script(const char *path)
 {
@@ -137,16 +151,8 @@ static sqlite3 *open_script(const char *path)
     } else if (strlen(script) != size) {
         fprintf(stderr, "schemascope: %s: not a SQLite database or SQL script\n",
                 path);
-    } else if (sqlite3_open(":memory:", &db) != SQLITE_OK) {
-        fprintf(stderr, "schemascope: %s\n", sqlite3_errmsg(db));
-        sqlite3_close(db);
-        db = NULL;
     } else {
-        db_harden(db);
-        if (run_script(db, path, script) != 0) {
-            sqlite3_close(db);
-            db = NULL;
-        }
+        db = schema_open_script(path, script);
     }
     free(script);
     return db;

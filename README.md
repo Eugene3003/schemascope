@@ -251,13 +251,14 @@ database has drifted from the script.
 
 Needs SQLite 3.37 or newer.
 
-Linux:
+Linux and macOS (macOS needs nothing installed beyond the command line tools):
 
 ```sh
-sudo apt install build-essential libsqlite3-dev sqlite3
+sudo apt install build-essential libsqlite3-dev sqlite3    # Debian, Ubuntu
 make
 make test
 make random
+make fuzz     # needs clang with libFuzzer
 ```
 
 Windows, with [MSYS2](https://www.msys2.org/) (UCRT64 shell):
@@ -291,6 +292,7 @@ The Windows program is linked statically, so `schemascope.exe` runs on its own.
 | `src/show.c`, `diff.c`, `lint.c`, `export.c`, `check.c`, `migrate.c`, `apply.c` | one command each |
 | `tests/run.sh` | fixed cases |
 | `tests/random_migrations.py` | random schemas with rows, migrated and verified |
+| `tests/fuzz/` | odd SQL for everything that reads it |
 
 ## License
 

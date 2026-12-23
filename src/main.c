@@ -10,7 +10,7 @@
 #include <io.h>
 #endif
 
-#define VERSION "0.7.0"
+#define VERSION "0.8.0"
 
 static const char USAGE[] =
     "Usage: schemascope show <schema>        list what is in a database\n"
