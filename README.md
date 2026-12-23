@@ -22,6 +22,13 @@ schemascope apply <database> <new>   back the database up and migrate it
 `<schema>`, `<old>` and `<new>` are database files or SQL scripts.
 [ROADMAP.md](ROADMAP.md) says where this is going.
 
+## Download
+
+Each release on the
+[Releases page](https://github.com/Eugene3003/schemascope/releases) has a
+program for Linux, macOS and Windows that needs nothing installed. To build it
+yourself, see [Build](#build).
+
 A schema can be a database file **or** an SQL script. So you can compare the
 `schema.sql` in your repository with the database that is really running.
 `show`, `diff`, `lint` and `check` take `--json` for other programs to read.

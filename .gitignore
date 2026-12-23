@@ -10,3 +10,5 @@ fuzz-crash.sql
 crash-*
 timeout-*
 oom-*
+build-release/
+dist/
