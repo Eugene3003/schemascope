@@ -13,6 +13,7 @@ schemascope apply app.db schema.sql    # do it
 schemascope show <schema>            list tables, columns, keys and indexes
 schemascope diff <old> <new>         what changed from old to new
 schemascope lint <schema>            find common design mistakes
+schemascope export <schema>          write it as an SQL script
 schemascope check <database> <new>   will its data fit that schema?
 schemascope migrate <old> <new>      write the SQL that turns old into new
 schemascope apply <database> <new>   back the database up and migrate it
@@ -23,7 +24,19 @@ schemascope apply <database> <new>   back the database up and migrate it
 
 A schema can be a database file **or** an SQL script. So you can compare the
 `schema.sql` in your repository with the database that is really running.
-To export a script from a database, use `sqlite3 app.db .schema > schema.sql`.
+`show`, `diff`, `lint` and `check` take `--json` for other programs to read.
+
+## export
+
+Start a `schema.sql` from a database you already have:
+
+```sh
+schemascope export app.db -o schema.sql
+```
+
+The definitions are copied as the database has them: tables with their
+indexes, then views and triggers. Use `-o` rather than `>` in Windows
+PowerShell, where `>` writes UTF-16.
 
 ## diff
 
@@ -164,14 +177,30 @@ SQLite accepts all of these without a word when you create the tables.
 
 ```console
 $ schemascope lint app.db
-log: no primary key
-log.level: no column type
-orders(user_id): no index for this foreign key, so deleting from users scans all of orders
-orders(coupon): coupons(code) is not a primary key or UNIQUE, so SQLite reports "foreign key mismatch"
-orders(shop_id): refers to missing table shops
-users: index users_email is not needed, a UNIQUE constraint already covers it
+log: no primary key [no-primary-key]
+log.level: no column type [no-column-type]
+orders(user_id): no index for this foreign key, so deleting from users scans all of orders [unindexed-key]
+orders(coupon): coupons(code) is not a primary key or UNIQUE, so SQLite reports "foreign key mismatch" [key-mismatch]
+orders(shop_id): refers to missing table shops [missing-table]
+users: index users_email is not needed, a UNIQUE constraint already covers it [redundant-index]
 6 problems
 ```
+
+| Rule | What it finds |
+|------|---------------|
+| `no-primary-key` | a table without one |
+| `nullable-primary-key` | a primary key that accepts NULL, as SQLite's do unless they say `NOT NULL` |
+| `no-column-type` | a column declared without a type |
+| `missing-table`, `missing-column` | a foreign key that points at nothing |
+| `key-mismatch` | a foreign key SQLite cannot use |
+| `key-type` | a text column that refers to a number, or the reverse |
+| `key-action` | `ON DELETE SET NULL` on a `NOT NULL` column, and the like |
+| `unindexed-key` | a foreign key that no index covers |
+| `redundant-index` | an index that another one already covers |
+| `quoted-string` | `"text"` in double quotes, which SQLite takes for a name first |
+
+`--ignore rule` leaves a rule out, and `--ignore table:rule` leaves it out for
+one table.
 
 ## show
 
@@ -199,7 +228,7 @@ table books (without rowid)
 
 | Code | Meaning |
 |------|---------|
-| 0 | nothing to report, the data fits (`check`), the SQL was written, or the database was migrated |
+| 0 | nothing to report, the data fits (`check`), the script was written, or the database was migrated |
 | 1 | differences (`diff`), problems (`lint`), data that does not fit, permission needed (`apply`), or something left to you |
 | 2 | wrong usage, or a file could not be read or written |
 
@@ -214,9 +243,9 @@ database has drifted from the script.
   still use a lot of time or memory.
 - Control characters in names are replaced, so a name cannot send escape codes
   to your terminal.
-- `migrate` copies definitions into a script that you will run. It writes none
-  if a definition holds control characters or more than one statement, which a
-  database edited by hand can. It never overwrites a file.
+- `migrate` and `export` copy definitions into a script that you will run. They
+  write none if a definition holds control characters or more than one
+  statement, which a database edited by hand can. They never overwrite a file.
 
 ## Build
 
@@ -258,7 +287,8 @@ The Windows program is linked statically, so `schemascope.exe` runs on its own.
 | `src/run.c` | opens databases safely, copies them, runs statements |
 | `src/rename.c` | reads `--rename` and applies it to the old schema |
 | `src/fill.c` | reads `--set` and checks its expressions |
-| `src/show.c`, `diff.c`, `lint.c`, `check.c`, `migrate.c`, `apply.c` | one command each |
+| `src/json.c` | writes the `--json` output |
+| `src/show.c`, `diff.c`, `lint.c`, `export.c`, `check.c`, `migrate.c`, `apply.c` | one command each |
 | `tests/run.sh` | fixed cases |
 | `tests/random_migrations.py` | random schemas with rows, migrated and verified |
 

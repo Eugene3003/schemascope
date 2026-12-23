@@ -20,8 +20,22 @@ int sql_has_control(const char *sql);
 /* Does every parenthesis close, and none before it opens? */
 int sql_parentheses_match(const char *sql);
 
+/* Add a statement taken from a database, with its semicolon. A trailing
+ * comment in it must not swallow that. */
+void sql_add_statement(Str *out, const char *sql);
+
 /* Skip white space and comments. */
 const char *sql_skip_blank(const char *p);
+
+/* Where the token at p ends: a quoted text, a word or one symbol. */
+const char *sql_token_end(const char *p);
+
+/* The name between quotes, doubled quotes made single. The caller frees it. */
+char *sql_unquote(const char *start, const char *end);
+
+/* What SQLite turns the values of a column into, by the words in its type:
+ * "integer", "text", "blob", "real" or "numeric". */
+const char *sql_affinity(const char *type, int strict);
 
 /* SQL reduced to its tokens, so that layout, comments, letter case and quoted
  * names do not count as differences. The caller frees it. */

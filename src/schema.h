@@ -88,9 +88,18 @@ int schema_read(sqlite3 *db, const char *path, Schema *s);
 int schema_load(const char *path, Schema *s);
 void schema_free(Schema *s);
 
+/* Can every definition be copied into a script as it is? A database that was
+ * edited by hand can hold text that would do something else there. */
+int schema_is_safe_to_write(const Schema *s);
+
 /* Make the tables and indexes of a schema again in a database in memory, and
  * with `views` its views and triggers too. NULL with *why to be freed. */
 sqlite3 *schema_rebuild(const Schema *s, int views, char **why);
+
+/* The tables, views or triggers in the order they were made. The caller frees
+ * the list. */
+const Table **schema_tables_in_order(const Schema *s);
+const Object **schema_objects_in_order(const Object *objects, int count);
 
 const Table *schema_table(const Schema *s, const char *name);
 const Column *table_column(const Table *t, const char *name);

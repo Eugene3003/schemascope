@@ -40,6 +40,17 @@ run 1 lint problems.sql
 same_as expected/lint.txt
 run 0 lint clean.sql
 contains "no problems found"
+run 1 lint rules.sql
+same_as expected/rules.txt
+run 1 lint rules.sql --ignore quoted-string --ignore items:key-type
+contains "2 problems, 4 ignored"
+run 2 lint rules.sql --ignore no-such-rule
+contains "there is no rule no-such-rule"
+
+# export: the statements, tables first
+run 0 export features.sql
+contains "CREATE TABLE authors"
+contains "CREATE TRIGGER authors_gone"
 
 # command line
 run 0 --help
@@ -568,6 +579,59 @@ SQL
     contains "no such column: nope"
     run 2 diff s.db s_new.sql --set "people.price=1"
     is s.db "SELECT count(*) FROM people" 2
+
+    # ---- export: a schema.sql to start from ----
+    run 0 export features.db -o exported1.sql
+    run 0 diff features.db exported1.sql
+    run 0 export exported1.sql -o exported2.sql
+    cmp -s exported1.sql exported2.sql || fail "export of an export differs"
+    run 2 export features.db -o exported1.sql
+    contains "already exists"
+    run 2 export evil.db
+    grep -q "^\.shell" "$tmp/out" && fail "a hidden command reached the export"
+    echo "CREATE TABLE t(a); CREATE VIEW v AS SELECT * FROM t; DROP TABLE t;" > broken.sql
+    run 0 export broken.sql
+    printf '\377\376C\0' > utf16.sql
+    run 2 show utf16.sql
+    contains "UTF-16"
+
+    # ---- --json ----
+    # json <path> <expected>: a value in what the last command printed
+    json() {
+        got=$(cd "$tmp" && sqlite3 :memory: \
+            "SELECT json_extract(CAST(readfile('out') AS TEXT), '$1')" | tr -d '\r')
+        [ "$got" = "$2" ] || fail "JSON $1 is '$got', expected '$2'"
+    }
+    run 0 show features.db --json
+    json '$.tables[0].name' authors
+    json '$.tables[0].columns[1].not_null' 1
+    json '$.triggers[0].table' authors
+    run 1 diff "$tests/old.sql" "$tests/new.sql" --json
+    json '$.different' 1
+    json '$.changes[0].kind' table
+    json '$.changes[0].details[0].name' title
+    run 0 diff "$tests/new.sql" "$tests/new.sql" --json
+    json '$.different' 0
+    run 1 lint "$tests/rules.sql" --json --ignore quoted-string
+    json '$.problems[0].rule' nullable-primary-key
+    json '$.ignored' 3
+    run 1 check c.db "$tests/new.sql" --json
+    json '$.fits' 0
+    json '$.refused[0].table' posts
+    json '$.refused[0].reasons[0].examples[0]' "id 5"
+    json '$.refused[1].table' users
+    json '$.refused[1].rows' 2
+    sqlite3 json.db < s_setup.sql
+    run 0 check json.db s_new.sql --json --set "people.full_name=first" \
+        --set "people.city=coalesce(last, 'x')"
+    json '$.fits' 1
+    json '$.nothing_to_change' 0
+    json '$.loses_data' 1
+    json '$.deleted[0].column' first
+    json '$.set[1].rows' 2
+    run 1 check keys.db v_new.sql --json
+    json '$.broken_keys[0].rows' 2
+    json '$.broken_keys[0].parent' p
 
     # the database is read, never written, even when check fails or cannot run
     run 2 check missing.db u_new.sql

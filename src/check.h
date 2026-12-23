@@ -2,6 +2,7 @@
 #ifndef SCHEMASCOPE_CHECK_H
 #define SCHEMASCOPE_CHECK_H
 
+#include "json.h"
 #include "migrate.h"
 
 #include <sqlite3.h>
@@ -14,6 +15,6 @@ typedef struct {
 /* Run a plan on a copy of the database that `database` is open on, and print
  * what would be lost and what is in the way. Returns 0, or -1 on an error. */
 int rehearse(sqlite3 *database, const Schema *after, const Plan *plan,
-             Rehearsal *result);
+             Json *json, Rehearsal *result);
 
 #endif

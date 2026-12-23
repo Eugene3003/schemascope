@@ -1,0 +1,7 @@
+codes.code: a primary key that accepts NULL: add NOT NULL [nullable-primary-key]
+codes.label: DEFAULT "none" is text only by a quirk of SQLite: write it in single quotes [quoted-string]
+items: "new" in an expression is text only by a quirk of SQLite: write it in single quotes [quoted-string]
+items: "used" in an expression is text only by a quirk of SQLite: write it in single quotes [quoted-string]
+items(code): INTEGER items.code refers to TEXT codes.code, so they compare in surprising ways [key-type]
+items(owner): ON DELETE SET NULL cannot work, because items.owner is NOT NULL [key-action]
+6 problems

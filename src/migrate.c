@@ -10,7 +10,6 @@
 #include "sql.h"
 #include "util.h"
 
-#include <errno.h>
 #include <sqlite3.h>
 #include <stdarg.h>
 
@@ -51,12 +50,10 @@ static void put_drop(const Migration *m, const char *kind, const char *name)
     put(m, ";\n");
 }
 
-/* A statement taken from a database. A trailing -- comment in it must not
- * swallow the semicolon. */
+/* A statement taken from a database. */
 static void put_statement(const Migration *m, const char *sql)
 {
-    put(m, sql);
-    put(m, strstr(sql, "--") ? "\n;\n" : ";\n");
+    sql_add_statement(&m->plan->sql, sql);
 }
 
 /* Said twice: in the script, and to whoever runs this command. */
@@ -271,10 +268,10 @@ static Change table_change(const Schema *before, const Table *b,
     if (fills_in(fills, b->name)) /* the rows are copied to set the values */
         return REBUILD;
 
-    Str changes = {0};
+    Deltas changes = {0};
     table_definition_changes(a, b, &changes);
-    int same = !changes.len;
-    free(changes.data);
+    int same = !changes.count;
+    deltas_free(&changes);
     if (same)
         return KEEP;
     if (a->is_virtual || b->is_virtual)
@@ -309,32 +306,12 @@ static int view_is_dropped(const Migration *m, const char *name)
                  !unchanged(m->after->views, m->after->nviews, v));
 }
 
-/* The rules of https://sqlite.org/datatype3.html: what SQLite turns the
- * values of a column into, by the words in its type. */
-static const char *affinity(const char *type, int strict)
-{
-    char *t = sql_normalize(type);
-    const char *result = "numeric";
-    if (strict && strcmp(t, "any") == 0)
-        result = "blob"; /* keeps what it gets */
-    else if (strstr(t, "int"))
-        result = "integer";
-    else if (strstr(t, "char") || strstr(t, "clob") || strstr(t, "text"))
-        result = "text";
-    else if (!*t || strstr(t, "blob"))
-        result = "blob";
-    else if (strstr(t, "real") || strstr(t, "floa") || strstr(t, "doub"))
-        result = "real";
-    free(t);
-    return result;
-}
-
 int converts_values(const Table *a, const Column *x, const Table *b,
                     const Column *y)
 {
-    const char *kind = affinity(y->type, b->strict);
+    const char *kind = sql_affinity(y->type, b->strict);
     return strcmp(kind, "blob") != 0 &&
-           strcmp(kind, affinity(x->type, a->strict)) != 0;
+           strcmp(kind, sql_affinity(x->type, a->strict)) != 0;
 }
 
 int copy_columns(const Table *a, const Table *b, const Fills *fills,
@@ -562,42 +539,10 @@ static void add_columns(const Migration *m, const Table *a, const Table *b)
     sql_free_items(new, nnew);
 }
 
-static int table_order(const void *a, const void *b)
-{
-    return (*(const Table *const *)a)->order - (*(const Table *const *)b)->order;
-}
-
-static int object_order(const void *a, const void *b)
-{
-    return (*(const Object *const *)a)->order -
-           (*(const Object *const *)b)->order;
-}
-
-/* The new tables in the order they were made. The caller frees the list. */
-static const Table **tables_in_order(const Schema *s)
-{
-    const Table **list = xmalloc((size_t)s->ntables * sizeof *list);
-    for (int i = 0; i < s->ntables; i++)
-        list[i] = &s->tables[i];
-    if (s->ntables > 1)
-        qsort(list, (size_t)s->ntables, sizeof *list, table_order);
-    return list;
-}
-
-static const Object **objects_in_order(const Object *objects, int count)
-{
-    const Object **list = xmalloc((size_t)count * sizeof *list);
-    for (int i = 0; i < count; i++)
-        list[i] = &objects[i];
-    if (count > 1)
-        qsort(list, (size_t)count, sizeof *list, object_order);
-    return list;
-}
-
 /* Drop what goes, and change and add what stays and comes. */
 static void change_tables(const Migration *m)
 {
-    const Table **tables = tables_in_order(m->after);
+    const Table **tables = schema_tables_in_order(m->after);
     /* A --set expression may look things up in other tables, so all the rows
      * are moved while every old table is still there. Without one, a table is
      * swapped as soon as it is filled, which takes less space. */
@@ -640,7 +585,7 @@ static void change_tables(const Migration *m)
 
 static void create_indexes(const Migration *m)
 {
-    const Table **tables = tables_in_order(m->after);
+    const Table **tables = schema_tables_in_order(m->after);
     for (int i = 0; i < m->after->ntables; i++) {
         const Table *b = tables[i];
         /* a table that was built anew has no index left */
@@ -662,13 +607,13 @@ static void create_indexes(const Migration *m)
 static void create_views_and_triggers(const Migration *m)
 {
     const Schema *a = m->before, *b = m->after;
-    const Object **views = objects_in_order(b->views, b->nviews);
+    const Object **views = schema_objects_in_order(b->views, b->nviews);
     for (int i = 0; i < b->nviews; i++)
         if (m->recreate_all || !unchanged(a->views, a->nviews, views[i]))
             put_statement(m, views[i]->sql);
     free(views);
 
-    const Object **triggers = objects_in_order(b->triggers, b->ntriggers);
+    const Object **triggers = schema_objects_in_order(b->triggers, b->ntriggers);
     for (int i = 0; i < b->ntriggers; i++) {
         const Object *t = triggers[i];
         if (m->recreate_all || view_is_dropped(m, t->on) ||
@@ -736,47 +681,6 @@ static void check_broken_keys(const Migration *m, KeyCheck check)
 }
 
 /* ---- the whole migration ---- */
-
-/* A database edited by hand can hold more than the one statement SQLite reads
- * from it. Copied into a script, the rest would run, and the sqlite3 shell
- * takes a line starting with a dot as a command of its own. */
-static int is_one_statement(const char *sql)
-{
-    Str text = {0};
-    str_add(&text, sql);
-    str_add(&text, "\n;");
-
-    size_t length = sql_statement_length(text.data);
-    int ok = length == text.len && sqlite3_complete(text.data);
-    free(text.data);
-    return ok;
-}
-
-static int can_copy(const char *sql)
-{
-    return !sql || (!sql_has_control(sql) && is_one_statement(sql));
-}
-
-/* Every name is part of some SQL text, so checking the SQL covers them. */
-static int is_safe_to_write(const Schema *s)
-{
-    if (s->control_names)
-        return 0;
-    for (int i = 0; i < s->ntables; i++) {
-        if (!can_copy(s->tables[i].sql))
-            return 0;
-        for (int j = 0; j < s->tables[i].nindexes; j++)
-            if (!can_copy(s->tables[i].indexes[j].sql))
-                return 0;
-    }
-    for (int i = 0; i < s->nviews; i++)
-        if (!can_copy(s->views[i].sql))
-            return 0;
-    for (int i = 0; i < s->ntriggers; i++)
-        if (!can_copy(s->triggers[i].sql))
-            return 0;
-    return 1;
-}
 
 static int any_object_changed(const Object *a, int na, const Object *b, int nb)
 {
@@ -871,7 +775,7 @@ int plan_make(const Schema *before, const Schema *after,
               const Instructions *told, Plan *plan)
 {
     *plan = (Plan){0};
-    if (!is_safe_to_write(before) || !is_safe_to_write(after)) {
+    if (!schema_is_safe_to_write(before) || !schema_is_safe_to_write(after)) {
         fputs("schemascope: a definition holds control characters or more than "
               "one statement, so no SQL was written\n", stderr);
         return -1;
@@ -934,28 +838,13 @@ static const char SHELL_HEADER[] =
     "it at\n-- an sqlite3 prompt: there SQLite carries on after an error.\n"
     ".bail on\n";
 
-/* A new file for the script. Never overwrite: it could be a database. */
-static FILE *new_file(const char *path)
-{
-    FILE *f = fopen_utf8(path, "rb");
-    if (f) {
-        fclose(f);
-        fprintf(stderr, "schemascope: %s already exists\n", path);
-        return NULL;
-    }
-    f = fopen_utf8(path, "wb");
-    if (!f)
-        fprintf(stderr, "schemascope: %s: %s\n", path, strerror(errno));
-    return f;
-}
-
 int cmd_migrate(const Schema *before, const Schema *after,
                 const Instructions *told, const char *path)
 {
     Plan plan;
     if (plan_make(before, after, told, &plan) != 0)
         return 2;
-    FILE *out = path ? new_file(path) : stdout;
+    FILE *out = path ? fopen_new(path) : stdout;
     if (!out) {
         plan_free(&plan);
         return 2;

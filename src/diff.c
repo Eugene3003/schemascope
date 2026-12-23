@@ -1,9 +1,34 @@
 /* What changed from one schema to another: + added, - removed, ~ changed. */
 #include "commands.h"
+#include "json.h"
 #include "sql.h"
 #include "util.h"
 
 #include <sqlite3.h>
+
+/* ---- collecting the differences inside a table ---- */
+
+static void add_delta(Deltas *d, char sign, const char *kind, const char *name,
+                      const char *before, const char *after)
+{
+    Delta *x = PUSH(d->list, d->count);
+    x->sign = sign;
+    x->kind = kind;
+    x->name = xstrdup(name);
+    x->before = xstrdup(before);
+    x->after = xstrdup(after);
+}
+
+void deltas_free(Deltas *d)
+{
+    for (int i = 0; i < d->count; i++) {
+        free(d->list[i].name);
+        free(d->list[i].before);
+        free(d->list[i].after);
+    }
+    free(d->list);
+    *d = (Deltas){0};
+}
 
 /* ---- columns and table constraints, as written in CREATE TABLE ---- */
 
@@ -24,21 +49,14 @@ static int has_constraint(const Item *items, int count, const char *key)
     return 0;
 }
 
-static void add_item(Str *out, char sign, const Item *item)
+static void add_item(Deltas *out, char sign, const Item *item)
 {
-    if (item->name)
-        str_addf(out, "    %c column %s%s%s\n", sign, item->name,
-                 *item->text ? " " : "", item->text);
-    else
-        str_addf(out, "    %c constraint %s\n", sign, item->text);
+    add_delta(out, sign, item->name ? "column" : "constraint", item->name,
+              sign == '-' ? item->text : NULL, sign == '+' ? item->text : NULL);
 }
 
-static const char *definition(const Item *item)
-{
-    return *item->text ? item->text : "(no type)";
-}
-
-static void diff_items(const Item *a, int na, const Item *b, int nb, Str *out)
+static void diff_items(const Item *a, int na, const Item *b, int nb,
+                       Deltas *out)
 {
     int last = -1, moved = 0;
     for (int i = 0; i < na; i++) {
@@ -53,8 +71,7 @@ static void diff_items(const Item *a, int na, const Item *b, int nb, Str *out)
             continue;
         }
         if (strcmp(a[i].key, after->key) != 0)
-            str_addf(out, "    ~ column %s: %s -> %s\n", a[i].name,
-                     definition(&a[i]), definition(after));
+            add_delta(out, '~', "column", a[i].name, a[i].text, after->text);
         int position = (int)(after - b);
         moved |= position < last;
         last = position;
@@ -64,7 +81,7 @@ static void diff_items(const Item *a, int na, const Item *b, int nb, Str *out)
                       : !has_constraint(a, na, b[i].key))
             add_item(out, '+', &b[i]);
     if (moved)
-        str_add(out, "    ~ column order changed\n");
+        add_delta(out, '~', "column order", NULL, NULL, NULL);
 }
 
 /* ---- indexes made with CREATE INDEX ---- */
@@ -79,7 +96,7 @@ static char *index_text(const Index *ix)
     return str_take(&s);
 }
 
-static void diff_indexes(const Table *a, const Table *b, Str *out)
+static void diff_indexes(const Table *a, const Table *b, Deltas *out)
 {
     for (int i = 0; i < a->nindexes; i++) {
         const Index *before = &a->indexes[i];
@@ -91,12 +108,7 @@ static void diff_indexes(const Table *a, const Table *b, Str *out)
 
         char *x = index_text(before);
         char *y = after ? index_text(after) : NULL;
-        if (!y)
-            str_addf(out, "    - index %s %s\n", before->name, x);
-        else if (strcmp(x, y) != 0)
-            str_addf(out, "    ~ index %s: %s -> %s\n", before->name, x, y);
-        else
-            str_addf(out, "    ~ index %s: definition changed\n", before->name);
+        add_delta(out, y ? '~' : '-', "index", before->name, x, y);
         free(x);
         free(y);
     }
@@ -105,20 +117,18 @@ static void diff_indexes(const Table *a, const Table *b, Str *out)
         if (after->origin != 'c' || table_index(a, after->name))
             continue;
         char *y = index_text(after);
-        str_addf(out, "    + index %s %s\n", after->name, y);
+        add_delta(out, '+', "index", after->name, NULL, y);
         free(y);
     }
 }
 
-/* ---- the whole schema ---- */
-
-void table_definition_changes(const Table *a, const Table *b, Str *out)
+void table_definition_changes(const Table *a, const Table *b, Deltas *out)
 {
-    size_t start = out->len;
+    int start = out->count;
     const char *x = table_options(a), *y = table_options(b);
     if (strcmp(x, y) != 0)
-        str_addf(out, "    ~ options: %s -> %s\n", *x ? x : "none",
-                 *y ? y : "none");
+        add_delta(out, '~', "options", NULL, *x ? x : "none",
+                  *y ? y : "none");
 
     if (!a->is_virtual && !b->is_virtual) {
         Item *before, *after;
@@ -129,26 +139,99 @@ void table_definition_changes(const Table *a, const Table *b, Str *out)
         sql_free_items(after, nafter);
     }
     /* The safety net: never call two different definitions the same. */
-    if (out->len == start && !sql_same(a->sql, b->sql))
-        str_add(out, "    ~ definition changed\n");
+    if (out->count == start && !sql_same(a->sql, b->sql))
+        add_delta(out, '~', "definition", NULL, NULL, NULL);
 }
 
-static int diff_table(const Table *a, const Table *b)
-{
-    Str out = {0};
-    table_definition_changes(a, b, &out);
-    diff_indexes(a, b, &out);
+/* ---- writing one difference ---- */
 
-    char *lines = str_take(&out);
-    int changed = *lines != '\0';
+static const char *definition(const char *text)
+{
+    return *text ? text : "(no type)";
+}
+
+static void print_delta(const Delta *d)
+{
+    const char *text = d->sign == '-' ? d->before : d->after;
+    if (!strcmp(d->kind, "column") && d->sign == '~')
+        printf("    ~ column %s: %s -> %s\n", d->name, definition(d->before),
+               definition(d->after));
+    else if (!strcmp(d->kind, "column"))
+        printf("    %c column %s%s%s\n", d->sign, d->name, *text ? " " : "",
+               text);
+    else if (!strcmp(d->kind, "constraint"))
+        printf("    %c constraint %s\n", d->sign, text);
+    else if (!strcmp(d->kind, "options"))
+        printf("    ~ options: %s -> %s\n", d->before, d->after);
+    else if (!strcmp(d->kind, "index") && d->sign != '~')
+        printf("    %c index %s %s\n", d->sign, d->name, text);
+    else if (!strcmp(d->kind, "index") && strcmp(d->before, d->after) != 0)
+        printf("    ~ index %s: %s -> %s\n", d->name, d->before, d->after);
+    else if (!strcmp(d->kind, "index"))
+        printf("    ~ index %s: definition changed\n", d->name);
+    else
+        printf("    ~ %s changed\n", d->kind); /* definition, column order */
+}
+
+static const char *change_word(char sign)
+{
+    return sign == '+' ? "added" : sign == '-' ? "removed" : "changed";
+}
+
+/* A table, view or trigger that differs. `json` is NULL for text. */
+static void report(Json *json, char sign, const char *kind, const char *name,
+                   const Deltas *details)
+{
+    if (!json) {
+        if (sign == '~' && !details)
+            printf("~ %s %s (definition changed)\n", kind, name);
+        else
+            printf("%c %s %s\n", sign, kind, name);
+        for (int i = 0; details && i < details->count; i++)
+            print_delta(&details->list[i]);
+        return;
+    }
+    json_open(json, NULL, '{');
+    json_string(json, "change", change_word(sign));
+    json_string(json, "kind", kind);
+    json_string(json, "name", name);
+    if (details) {
+        json_open(json, "details", '[');
+        for (int i = 0; i < details->count; i++) {
+            const Delta *d = &details->list[i];
+            json_open(json, NULL, '{');
+            json_string(json, "change", change_word(d->sign));
+            json_string(json, "kind", d->kind);
+            if (d->name)
+                json_string(json, "name", d->name);
+            if (d->before)
+                json_string(json, "before", d->before);
+            if (d->after)
+                json_string(json, "after", d->after);
+            json_close(json, '}');
+        }
+        json_close(json, ']');
+    }
+    json_close(json, '}');
+}
+
+/* ---- the whole schema ---- */
+
+static int diff_table(Json *json, const Table *a, const Table *b)
+{
+    Deltas details = {0};
+    table_definition_changes(a, b, &details);
+    diff_indexes(a, b, &details);
+
+    int changed = details.count > 0;
     if (changed)
-        printf("~ table %s\n%s", a->name, lines);
-    free(lines);
+        report(json, '~', "table", a->name, &details);
+    deltas_free(&details);
     return changed;
 }
 
 /* Both lists are sorted by name, so walk them side by side. */
-static int diff_tables(const Schema *a, const Schema *b)
+static int diff_tables(Json *json, const Schema *a, const Schema *b)
 {
     int i = 0, j = 0, changes = 0;
     while (i < a->ntables || j < b->ntables) {
@@ -156,19 +239,19 @@ static int diff_tables(const Schema *a, const Schema *b)
                     : j == b->ntables ? -1
                     : sqlite3_stricmp(a->tables[i].name, b->tables[j].name);
         if (order < 0) {
-            printf("- table %s\n", a->tables[i++].name);
+            report(json, '-', "table", a->tables[i++].name, NULL);
             changes++;
         } else if (order > 0) {
-            printf("+ table %s\n", b->tables[j++].name);
+            report(json, '+', "table", b->tables[j++].name, NULL);
             changes++;
         } else {
-            changes += diff_table(&a->tables[i++], &b->tables[j++]);
+            changes += diff_table(json, &a->tables[i++], &b->tables[j++]);
         }
     }
     return changes;
 }
 
-static int diff_objects(const char *kind, const Object *a, int na,
+static int diff_objects(Json *json, const char *kind, const Object *a, int na,
                         const Object *b, int nb)
 {
     int i = 0, j = 0, changes = 0;
@@ -177,14 +260,14 @@ static int diff_objects(const char *kind, const Object *a, int na,
                     : j == nb ? -1
                               : sqlite3_stricmp(a[i].name, b[j].name);
         if (order < 0) {
-            printf("- %s %s\n", kind, a[i++].name);
+            report(json, '-', kind, a[i++].name, NULL);
             changes++;
         } else if (order > 0) {
-            printf("+ %s %s\n", kind, b[j++].name);
+            report(json, '+', kind, b[j++].name, NULL);
             changes++;
         } else {
             if (!sql_same(a[i].sql, b[j].sql)) {
-                printf("~ %s %s (definition changed)\n", kind, a[i].name);
+                report(json, '~', kind, a[i].name, NULL);
                 changes++;
             }
             i++;
@@ -194,44 +277,70 @@ static int diff_objects(const char *kind, const Object *a, int na,
     return changes;
 }
 
-static void print_renames(const Renames *renames)
+/* Tables first, then columns, in the order they are renamed. */
+static void report_renames(Json *json, const Renames *renames)
 {
     for (int columns = 0; columns <= 1; columns++)
         for (int i = 0; i < renames->count; i++) {
             const Rename *x = &renames->list[i];
             if (!x->column != !columns)
                 continue;
-            if (!x->column)
-                printf("> table %s -> %s\n", x->table, x->to);
-            else
-                printf("> column %s.%s -> %s\n", x->table, x->column, x->to);
+            Str name = {0};
+            str_add(&name, x->table);
+            if (x->column)
+                str_addf(&name, ".%s", x->column);
+            const char *kind = x->column ? "column" : "table";
+            if (json) {
+                json_open(json, NULL, '{');
+                json_string(json, "change", "renamed");
+                json_string(json, "kind", kind);
+                json_string(json, "name", name.data);
+                json_string(json, "to", x->to);
+                json_close(json, '}');
+            } else {
+                printf("> %s %s -> %s\n", kind, name.data, x->to);
+            }
+            free(name.data);
         }
 }
 
 int cmd_diff(const Schema *before, const Schema *after,
-             const Instructions *told)
+             const Instructions *told, int as_json)
 {
     Renames renames = {0};
     Schema renamed = {0};
     if (renames_parse(&renames, told->renames, told->nrenames, before,
                       after) != 0)
         return 2;
-    if (renames.count) {
-        if (renames_apply(&renames, before, &renamed) != 0) {
-            renames_free(&renames);
-            return 2;
-        }
-        print_renames(&renames);
-        before = &renamed;
+    if (renames.count && renames_apply(&renames, before, &renamed) != 0) {
+        renames_free(&renames);
+        return 2;
     }
-    /* Separate statements: they print, so their order matters. */
-    int changes = renames.count + diff_tables(before, after);
-    changes += diff_objects("view", before->views, before->nviews,
+
+    Json buffer = {0}, *json = as_json ? &buffer : NULL;
+    if (json) {
+        json_open(json, NULL, '{');
+        json_open(json, "changes", '[');
+    }
+    report_renames(json, &renames);
+    if (renames.count)
+        before = &renamed;
+
+    /* Separate statements: they report, so their order matters. */
+    int changes = renames.count + diff_tables(json, before, after);
+    changes += diff_objects(json, "view", before->views, before->nviews,
                             after->views, after->nviews);
-    changes += diff_objects("trigger", before->triggers, before->ntriggers,
-                            after->triggers, after->ntriggers);
-    if (!changes)
+    changes += diff_objects(json, "trigger", before->triggers,
+                            before->ntriggers, after->triggers,
+                            after->ntriggers);
+    if (json) {
+        json_close(json, ']');
+        json_bool(json, "different", changes != 0);
+        json_close(json, '}');
+        json_print(json);
+    } else if (!changes) {
         puts("no differences");
+    }
     schema_free(&renamed);
     renames_free(&renames);
     return changes ? 1 : 0;

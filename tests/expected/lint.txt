@@ -1,7 +1,7 @@
-log: no primary key
-log.level: no column type
-orders(user_id): no index for this foreign key, so deleting from users scans all of orders
-orders(coupon): coupons(code) is not a primary key or UNIQUE, so SQLite reports "foreign key mismatch"
-orders(shop_id): refers to missing table shops
-users: index users_email is not needed, a UNIQUE constraint already covers it
+log: no primary key [no-primary-key]
+log.level: no column type [no-column-type]
+orders(user_id): no index for this foreign key, so deleting from users scans all of orders [unindexed-key]
+orders(coupon): coupons(code) is not a primary key or UNIQUE, so SQLite reports "foreign key mismatch" [key-mismatch]
+orders(shop_id): refers to missing table shops [missing-table]
+users: index users_email is not needed, a UNIQUE constraint already covers it [redundant-index]
 6 problems

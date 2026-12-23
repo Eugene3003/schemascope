@@ -10,7 +10,7 @@ CREATE TABLE posts (
 );
 CREATE INDEX posts_by_user ON posts (user_id, title);
 CREATE INDEX posts_titled ON posts (title) WHERE title > 'a';
-CREATE TABLE tags (name TEXT PRIMARY KEY);
+CREATE TABLE tags (name TEXT NOT NULL PRIMARY KEY);
 CREATE VIEW titles AS SELECT id, title FROM posts;
 CREATE TRIGGER posts_trim AFTER INSERT ON posts BEGIN
     UPDATE posts SET title = trim(title) WHERE id = new.id;

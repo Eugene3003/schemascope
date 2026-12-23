@@ -10,12 +10,15 @@
 #include <io.h>
 #endif
 
-#define VERSION "0.6.0"
+#define VERSION "0.7.0"
 
 static const char USAGE[] =
     "Usage: schemascope show <schema>        list what is in a database\n"
     "       schemascope diff <old> <new>     what changed from old to new\n"
-    "       schemascope lint <schema>        find common design mistakes\n"
+    "       schemascope lint <schema> [--ignore <rule>]\n"
+    "                                        find common design mistakes\n"
+    "       schemascope export <schema> [-o <file>]\n"
+    "                                        write it as an SQL script\n"
     "       schemascope check <database> <new>\n"
     "                                        would its data fit that schema?\n"
     "       schemascope migrate <old> <new> [-o <file>]\n"
@@ -29,39 +32,64 @@ static const char USAGE[] =
     "check, migrate and apply take --set table.column=expression for the value\n"
     "a column gets, made from the columns of the old row.\n"
     "apply also takes --allow-data-loss, --backup <file> and --no-backup.\n"
+    "show, diff, lint and check take --json. lint takes --ignore rule or\n"
+    "table:rule, as often as needed.\n"
     "Exit code: 0 nothing to report, 1 differences or problems, 2 error.\n";
 
-typedef enum { SHOW, LINT, DIFF, CHECK, MIGRATE, APPLY, UNKNOWN } Command;
+typedef enum {
+    SHOW,
+    LINT,
+    DIFF,
+    CHECK,
+    MIGRATE,
+    APPLY,
+    EXPORT,
+    UNKNOWN
+} Command;
 
 typedef struct {
     Command command;
     const char *files[2];
-    const char *output; /* migrate -o */
+    const char *output; /* export -o, migrate -o */
+    int json;           /* --json */
     Instructions told;  /* --rename and --set */
+    LintOptions lint;
     ApplyOptions apply;
 } Arguments;
 
 static Command command_named(const char *name)
 {
-    static const char *const names[] = {"show",  "lint",    "diff",
-                                        "check", "migrate", "apply"};
+    static const char *const names[] = {"show",    "lint",  "diff",  "check",
+                                        "migrate", "apply", "export"};
     for (int i = 0; i < UNKNOWN; i++)
         if (!strcmp(name, names[i]))
             return (Command)i;
     return UNKNOWN;
 }
 
-/* Returns 0, or -1 when the command line makes no sense. `renames` and `sets`
- * have room for argc entries each. */
-static int parse(int argc, char **argv, const char **renames,
-                 const char **sets, Arguments *a)
+/* The lists that options given more than once are collected in, each with
+ * room for argc entries. */
+typedef struct {
+    const char **renames, **sets, **ignored;
+} Lists;
+
+/* Returns 0, or -1 when the command line makes no sense. */
+static int parse(int argc, char **argv, const Lists *lists, Arguments *a)
 {
     *a = (Arguments){.command = command_named(argc > 1 ? argv[1] : "")};
+    const char **renames = lists->renames, **sets = lists->sets;
     a->told.renames = renames;
     a->told.sets = sets;
+    a->lint.ignore = lists->ignored;
     if (a->command == UNKNOWN)
         return -1;
-    int wanted = a->command == SHOW || a->command == LINT ? 1 : 2;
+    int wanted = a->command == SHOW || a->command == LINT ||
+                         a->command == EXPORT
+                     ? 1
+                     : 2;
+    int writes = a->command == EXPORT || a->command == MIGRATE;
+    int has_json = a->command == SHOW || a->command == LINT ||
+                   a->command == DIFF || a->command == CHECK;
     int applying = a->command == APPLY;
     ApplyOptions *how = &a->apply;
 
@@ -69,8 +97,12 @@ static int parse(int argc, char **argv, const char **renames,
     for (int i = 2; i < argc; i++) {
         const char *arg = argv[i];
         const char *value = i + 1 < argc ? argv[i + 1] : NULL;
-        if (a->command == MIGRATE && !a->output && value && !strcmp(arg, "-o"))
+        if (writes && !a->output && value && !strcmp(arg, "-o"))
             a->output = argv[++i];
+        else if (has_json && !strcmp(arg, "--json"))
+            a->json = 1;
+        else if (a->command == LINT && value && !strcmp(arg, "--ignore"))
+            lists->ignored[a->lint.nignore++] = argv[++i];
         else if (wanted == 2 && value && !strcmp(arg, "--rename"))
             renames[a->told.nrenames++] = argv[++i];
         else if (wanted == 2 && a->command != DIFF && value &&
@@ -91,14 +123,15 @@ static int parse(int argc, char **argv, const char **renames,
     return nfiles == wanted ? 0 : -1;
 }
 
-static int write_migration(const Schema *before, const Schema *after,
-                           const Instructions *told, const char *output)
+/* Keep line ends as they are inside SQL strings. */
+static void keep_line_ends(const char *output)
 {
 #ifdef _WIN32
-    if (!output) /* keep line ends as they are inside SQL strings */
+    if (!output)
         _setmode(_fileno(stdout), _O_BINARY);
+#else
+    (void)output;
 #endif
-    return cmd_migrate(before, after, told, output);
 }
 
 /* Read the schemas the command wants, then run it. */
@@ -125,16 +158,24 @@ static int run(const Arguments *a)
     if (loaded && a->files[1])
         loaded = schema_load(a->files[1], &second) == 0;
 
-    if (loaded && a->command == SHOW)
-        code = cmd_show(&first);
-    else if (loaded && a->command == LINT)
-        code = cmd_lint(&first);
-    else if (loaded && a->command == DIFF)
-        code = cmd_diff(&first, &second, &a->told);
-    else if (loaded && a->command == CHECK)
-        code = cmd_check(database, &first, &second, &a->told);
-    else if (loaded && a->command == MIGRATE)
-        code = write_migration(&first, &second, &a->told, a->output);
+    if (loaded && (a->command == EXPORT || a->command == MIGRATE))
+        keep_line_ends(a->output);
+
+    if (loaded && a->command == SHOW) {
+        code = cmd_show(&first, a->json);
+    } else if (loaded && a->command == LINT) {
+        LintOptions options = a->lint;
+        options.json = a->json;
+        code = cmd_lint(&first, &options);
+    } else if (loaded && a->command == DIFF) {
+        code = cmd_diff(&first, &second, &a->told, a->json);
+    } else if (loaded && a->command == CHECK) {
+        code = cmd_check(database, &first, &second, &a->told, a->json);
+    } else if (loaded && a->command == MIGRATE) {
+        code = cmd_migrate(&first, &second, &a->told, a->output);
+    } else if (loaded && a->command == EXPORT) {
+        code = cmd_export(&first, a->output);
+    }
 
     sqlite3_close(database);
     schema_free(&first);
@@ -191,15 +232,16 @@ int main(int argc, char **argv)
         return 0;
     }
 
-    const char **renames = xmalloc((size_t)argc * sizeof *renames);
-    const char **sets = xmalloc((size_t)argc * sizeof *sets);
+    size_t room = (size_t)argc * sizeof(char *);
+    Lists lists = {xmalloc(room), xmalloc(room), xmalloc(room)};
     Arguments arguments;
     int code = 2;
-    if (parse(argc, argv, renames, sets, &arguments) != 0)
+    if (parse(argc, argv, &lists, &arguments) != 0)
         fputs(USAGE, stderr);
     else
         code = run(&arguments);
-    free(renames);
-    free(sets);
+    free(lists.renames);
+    free(lists.sets);
+    free(lists.ignored);
     return code;
 }

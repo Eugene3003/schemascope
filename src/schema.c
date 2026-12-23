@@ -130,7 +130,11 @@ static sqlite3 *open_script(const char *path)
         return NULL;
 
     sqlite3 *db = NULL;
-    if (strlen(script) != size) {
+    if (!strncmp(script, "\xff\xfe", 2) || !strncmp(script, "\xfe\xff", 2)) {
+        fprintf(stderr, "schemascope: %s: this is UTF-16 text, which is what "
+                        "\">\" writes in Windows PowerShell; save it as UTF-8\n",
+                path);
+    } else if (strlen(script) != size) {
         fprintf(stderr, "schemascope: %s: not a SQLite database or SQL script\n",
                 path);
     } else if (sqlite3_open(":memory:", &db) != SQLITE_OK) {
@@ -540,7 +544,79 @@ void schema_free(Schema *s)
     *s = (Schema){0};
 }
 
+/* ---- copying definitions into a script ---- */
+
+/* SQLite reads one statement from each definition. Copied into a script, the
+ * rest would run, and the sqlite3 shell takes a line starting with a dot as a
+ * command of its own. */
+static int is_one_statement(const char *sql)
+{
+    Str text = {0};
+    str_add(&text, sql);
+    str_add(&text, "\n;");
+
+    size_t length = sql_statement_length(text.data);
+    int ok = length == text.len && sqlite3_complete(text.data);
+    free(text.data);
+    return ok;
+}
+
+static int can_copy(const char *sql)
+{
+    return !sql || (!sql_has_control(sql) && is_one_statement(sql));
+}
+
+/* Every name is part of some SQL text, so checking the SQL covers them. */
+int schema_is_safe_to_write(const Schema *s)
+{
+    if (s->control_names)
+        return 0;
+    for (int i = 0; i < s->ntables; i++) {
+        if (!can_copy(s->tables[i].sql))
+            return 0;
+        for (int j = 0; j < s->tables[i].nindexes; j++)
+            if (!can_copy(s->tables[i].indexes[j].sql))
+                return 0;
+    }
+    for (int i = 0; i < s->nviews; i++)
+        if (!can_copy(s->views[i].sql))
+            return 0;
+    for (int i = 0; i < s->ntriggers; i++)
+        if (!can_copy(s->triggers[i].sql))
+            return 0;
+    return 1;
+}
+
 /* ---- looking things up and describing them ---- */
+
+static int table_order(const void *a, const void *b)
+{
+    return (*(const Table *const *)a)->order - (*(const Table *const *)b)->order;
+}
+
+static int object_order(const void *a, const void *b)
+{
+    return (*(const Object *const *)a)->order -
+           (*(const Object *const *)b)->order;
+}
+
+const Table **schema_tables_in_order(const Schema *s)
+{
+    const Table **list = xmalloc((size_t)s->ntables * sizeof *list);
+    for (int i = 0; i < s->ntables; i++)
+        list[i] = &s->tables[i];
+    sort_by(list, s->ntables, sizeof *list, table_order);
+    return list;
+}
+
+const Object **schema_objects_in_order(const Object *objects, int count)
+{
+    const Object **list = xmalloc((size_t)count * sizeof *list);
+    for (int i = 0; i < count; i++)
+        list[i] = &objects[i];
+    sort_by(list, count, sizeof *list, object_order);
+    return list;
+}
 
 const Table *schema_table(const Schema *s, const char *name)
 {

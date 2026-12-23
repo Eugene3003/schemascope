@@ -115,7 +115,7 @@ int cmd_apply(const char *path, const Schema *after, const Instructions *told,
 
     reader = open_database(path, SQLITE_OPEN_READONLY);
     if (!reader ||
-        rehearse(reader, after, &plan, &rehearsal) != 0)
+        rehearse(reader, after, &plan, NULL, &rehearsal) != 0)
         goto done;
     if (!rehearsal.fits || (rehearsal.loses && !options->allow_data_loss)) {
         puts(rehearsal.fits

@@ -1,5 +1,6 @@
 #include "util.h"
 
+#include <errno.h>
 #include <stdarg.h>
 
 #ifdef _WIN32
@@ -92,6 +93,47 @@ char *str_take(Str *s)
     return data;
 }
 
+/* How many bytes the UTF-8 character at p takes, or 0 if it is not one. */
+static int utf8_length(const unsigned char *p)
+{
+    int n = p[0] < 0x80 ? 1 : p[0] >= 0xc2 && p[0] < 0xe0 ? 2
+            : p[0] >= 0xe0 && p[0] < 0xf0 ? 3
+            : p[0] >= 0xf0 && p[0] < 0xf5 ? 4
+                                          : 0;
+    for (int i = 1; i < n; i++)
+        if ((p[i] & 0xc0) != 0x80)
+            return 0;
+    /* too long a form, half of a pair, or beyond the last character */
+    if ((p[0] == 0xe0 && p[1] < 0xa0) || (p[0] == 0xed && p[1] >= 0xa0) ||
+        (p[0] == 0xf0 && p[1] < 0x90) || (p[0] == 0xf4 && p[1] >= 0x90))
+        return 0;
+    return n;
+}
+
+void str_add_json(Str *s, const char *text)
+{
+    str_add(s, "\"");
+    for (const unsigned char *p = (const unsigned char *)text; *p;) {
+        int n = utf8_length(p);
+        if (*p == '"' || *p == '\\')
+            str_addf(s, "\\%c", *p);
+        else if (*p == '\n')
+            str_add(s, "\\n");
+        else if (*p == '\t')
+            str_add(s, "\\t");
+        else if (*p < 0x20 || *p == 0x7f)
+            str_addf(s, "\\u%04x", *p);
+        else if (n == 2 && p[0] == 0xc2 && p[1] < 0xa0) /* C1 controls */
+            str_addf(s, "\\u%04x", p[1]);
+        else if (!n)
+            str_add(s, "\\ufffd");
+        else
+            str_addn(s, (const char *)p, (size_t)n);
+        p += n ? n : 1;
+    }
+    str_add(s, "\"");
+}
+
 #ifdef _WIN32
 /* The caller frees it. */
 static wchar_t *wide_text(const char *text)
@@ -128,4 +170,18 @@ void remove_utf8(const char *path)
 #else
     remove(path);
 #endif
+}
+
+FILE *fopen_new(const char *path)
+{
+    FILE *f = fopen_utf8(path, "rb");
+    if (f) { /* never overwrite: it could be a database */
+        fclose(f);
+        fprintf(stderr, "schemascope: %s already exists\n", path);
+        return NULL;
+    }
+    f = fopen_utf8(path, "wb");
+    if (!f)
+        fprintf(stderr, "schemascope: %s: %s\n", path, strerror(errno));
+    return f;
 }

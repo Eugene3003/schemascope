@@ -37,6 +37,12 @@ int sql_has_control(const char *sql)
     return 0;
 }
 
+void sql_add_statement(Str *out, const char *sql)
+{
+    str_add(out, sql);
+    str_add(out, strstr(sql, "--") ? "\n;\n" : ";\n");
+}
+
 const char *sql_skip_blank(const char *p)
 {
     for (;;) {
@@ -65,7 +71,7 @@ static int is_quote(char c)
 }
 
 /* Where the token starting at p ends: a quoted text, a word or one symbol. */
-static const char *token_end(const char *p)
+const char *sql_token_end(const char *p)
 {
     if (is_quote(*p)) {
         char close = *p == '[' ? ']' : *p;
@@ -90,7 +96,7 @@ int sql_parentheses_match(const char *sql)
 {
     int depth = 0;
     for (const char *p = sql; depth >= 0 && *(p = sql_skip_blank(p));
-         p = token_end(p))
+         p = sql_token_end(p))
         depth += (*p == '(') - (*p == ')');
     return depth == 0;
 }
@@ -122,7 +128,7 @@ static char *normalize(const char *p, const char *end)
 {
     Str out = {0};
     while ((p = sql_skip_blank(p)) < end && *p) {
-        const char *next = token_end(p);
+        const char *next = sql_token_end(p);
         if (out.len)
             str_addn(&out, &(char){SQL_SEPARATOR}, 1); /* "a b" is not a b */
 
@@ -140,6 +146,13 @@ static char *normalize(const char *p, const char *end)
         p = next;
     }
     return str_take(&out);
+}
+
+char *sql_unquote(const char *start, const char *end)
+{
+    Str name = {0};
+    add_unquoted(&name, start, end);
+    return str_take(&name);
 }
 
 char *sql_normalize(const char *sql)
@@ -179,11 +192,30 @@ int sql_mentions(const char *sql, const char *name)
     return found;
 }
 
+/* The rules of https://sqlite.org/datatype3.html */
+const char *sql_affinity(const char *type, int strict)
+{
+    char *t = sql_normalize(type);
+    const char *result = "numeric";
+    if (strict && strcmp(t, "any") == 0)
+        result = "blob"; /* keeps what it gets */
+    else if (strstr(t, "int"))
+        result = "integer";
+    else if (strstr(t, "char") || strstr(t, "clob") || strstr(t, "text"))
+        result = "text";
+    else if (!*t || strstr(t, "blob"))
+        result = "blob";
+    else if (strstr(t, "real") || strstr(t, "floa") || strstr(t, "doub"))
+        result = "real";
+    free(t);
+    return result;
+}
+
 const char *sql_body(const char *create_table)
 {
     const char *p = create_table;
     while (*(p = sql_skip_blank(p)) && *p != '(')
-        p = token_end(p);
+        p = sql_token_end(p);
     return p;
 }
 
@@ -193,7 +225,7 @@ static char *join(const char *p, const char *end)
     Str out = {0};
     const char *last = NULL;
     while ((p = sql_skip_blank(p)) < end && *p) {
-        const char *next = token_end(p);
+        const char *next = sql_token_end(p);
         if (last && p != last)
             str_add(&out, " ");
         str_addn(&out, p, (size_t)(next - p));
@@ -229,7 +261,7 @@ static void add_item(const char *p, const char *end, Item **items, int *count)
     if (p >= end)
         return;
     Item *item = PUSH(*items, *count);
-    const char *after_name = token_end(p);
+    const char *after_name = sql_token_end(p);
     item->sql = join(p, end);
 
     if (is_constraint(p, after_name)) {
@@ -271,7 +303,7 @@ int sql_items(const char *create_table, Item **items)
             add_item(start, p, items, &count);
             start = p + 1;
         }
-        p = token_end(p);
+        p = sql_token_end(p);
     }
     return count;
 }

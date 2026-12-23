@@ -12,6 +12,7 @@ Needs the sqlite3 command. A failing case stays on disk for a closer look.
 """
 import collections
 import copy
+import json
 import os
 import random
 import re
@@ -607,6 +608,28 @@ class Runner:
     def scope(self, cwd, *args):
         return self.run([self.program, *args], cwd)
 
+    def parsed(self, cwd, *args):
+        """The exit code and the JSON that a command printed."""
+        code, out, err = self.scope(cwd, *args)
+        if code not in (0, 1):
+            raise Problem("%s exit %d: %s" % (args[0], code, err))
+        try:
+            return code, json.loads(out)
+        except ValueError as e:
+            raise Problem("%s did not print JSON: %s" % (args[0], e))
+
+    def reading(self, d):
+        """The commands that only look."""
+        code, _, err = self.scope(d, "export", "app.db", "-o", "exported.sql")
+        if code != 0:
+            raise Problem("export exit %d: %s" % (code, err))
+        code, out, err = self.scope(d, "diff", "app.db", "exported.sql")
+        if code != 0:
+            raise Problem("export differs from its database:\n" + out + err)
+        for args in (["show", "app.db"], ["lint", "app.db"],
+                     ["lint", "new.sql"], ["diff", "app.db", "new.sql"]):
+            self.parsed(d, *args, "--json")
+
     def case(self, seed):
         """Returns what happened; raises Problem."""
         rng = random.Random(seed)
@@ -638,6 +661,7 @@ class Runner:
             return "skipped: the rows already break the old schema"
         before, whole = describe(path), everything(path)
 
+        self.reading(d)
         verdict, report, err = self.scope(d, "check", "app.db", "new.sql",
                                           *specs)
         # SQLite cannot rename the INTEGER PRIMARY KEY of a WITHOUT ROWID
@@ -647,6 +671,10 @@ class Runner:
             return "skipped: SQLite cannot do this rename"
         if verdict not in (0, 1):
             raise Problem("check exit %d: %s" % (verdict, err))
+        code, found = self.parsed(d, "check", "app.db", "new.sql", "--json",
+                                  *specs)
+        if code != verdict or found["fits"] != (verdict == 0):
+            raise Problem("check --json disagrees:\n%s\n%s" % (report, found))
         if everything(path) != whole:
             raise Problem("check changed the database")
 

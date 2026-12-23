@@ -32,8 +32,14 @@ void str_add(Str *s, const char *text);
 void str_addf(Str *s, const char *format, ...);
 char *str_take(Str *s); /* the text, never NULL; the caller frees it */
 
+/* Add text as a JSON string, quotes included. Bytes that are not UTF-8 become
+ * U+FFFD, so that the result is always valid JSON. */
+void str_add_json(Str *s, const char *text);
+
 /* fopen() and remove() that take a UTF-8 path on every system. */
 FILE *fopen_utf8(const char *path, const char *mode);
 void remove_utf8(const char *path);
+/* A file that must not be there yet, open for writing. NULL after saying why. */
+FILE *fopen_new(const char *path);
 
 #endif

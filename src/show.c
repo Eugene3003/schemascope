@@ -1,4 +1,5 @@
 #include "commands.h"
+#include "json.h"
 #include "util.h"
 
 /* Printed width of UTF-8 text: characters, not bytes. */
@@ -93,8 +94,119 @@ static const char *plural(int n)
     return n == 1 ? "" : "s";
 }
 
-int cmd_show(const Schema *s)
+/* ---- the same as JSON ---- */
+
+static void json_column(Json *j, const Column *c)
 {
+    json_open(j, NULL, '{');
+    json_string(j, "name", c->name);
+    json_string(j, "type", c->type);
+    json_bool(j, "not_null", c->notnull);
+    json_string(j, "default", c->dflt);
+    json_number(j, "primary_key", c->pk);
+    json_bool(j, "generated", c->generated);
+    json_close(j, '}');
+}
+
+static void json_names(Json *j, const char *key, char **names, int count)
+{
+    json_open(j, key, '[');
+    for (int i = 0; i < count; i++)
+        json_string(j, NULL, names[i]); /* NULL: the primary key is meant */
+    json_close(j, ']');
+}
+
+static void json_key(Json *j, const ForeignKey *fk)
+{
+    json_open(j, NULL, '{');
+    json_names(j, "columns", fk->from, fk->ncolumns);
+    json_string(j, "parent", fk->parent);
+    json_names(j, "parent_columns", fk->to, fk->ncolumns);
+    json_string(j, "on_delete", fk->on_delete);
+    json_string(j, "on_update", fk->on_update);
+    json_close(j, '}');
+}
+
+static void json_index(Json *j, const Index *ix)
+{
+    json_open(j, NULL, '{');
+    json_string(j, "name", ix->name);
+    json_string(j, "origin", ix->origin == 'c'   ? "create index"
+                             : ix->origin == 'u' ? "unique constraint"
+                                                 : "primary key");
+    json_bool(j, "unique", ix->unique);
+    json_bool(j, "partial", ix->partial);
+    json_open(j, "columns", '[');
+    for (int i = 0; i < ix->ncolumns; i++) {
+        json_open(j, NULL, '{');
+        json_string(j, "name", ix->columns[i].name); /* NULL: an expression */
+        json_string(j, "collation", ix->columns[i].coll);
+        json_bool(j, "descending", ix->columns[i].desc);
+        json_close(j, '}');
+    }
+    json_close(j, ']');
+    json_string(j, "sql", ix->sql);
+    json_close(j, '}');
+}
+
+static void json_table(Json *j, const Table *t)
+{
+    json_open(j, NULL, '{');
+    json_string(j, "name", t->name);
+    json_bool(j, "without_rowid", t->without_rowid);
+    json_bool(j, "strict", t->strict);
+    json_bool(j, "virtual", t->is_virtual);
+    json_open(j, "columns", '[');
+    for (int i = 0; i < t->ncolumns; i++)
+        json_column(j, &t->columns[i]);
+    json_close(j, ']');
+    json_open(j, "foreign_keys", '[');
+    for (int i = 0; i < t->nkeys; i++)
+        json_key(j, &t->keys[i]);
+    json_close(j, ']');
+    json_open(j, "indexes", '[');
+    for (int i = 0; i < t->nindexes; i++)
+        json_index(j, &t->indexes[i]);
+    json_close(j, ']');
+    json_string(j, "sql", t->sql);
+    json_close(j, '}');
+}
+
+static void json_objects(Json *j, const char *key, const Object *objects,
+                         int count)
+{
+    json_open(j, key, '[');
+    for (int i = 0; i < count; i++) {
+        json_open(j, NULL, '{');
+        json_string(j, "name", objects[i].name);
+        if (objects[i].on)
+            json_string(j, "table", objects[i].on);
+        json_string(j, "sql", objects[i].sql);
+        json_close(j, '}');
+    }
+    json_close(j, ']');
+}
+
+static void show_json(const Schema *s)
+{
+    Json j = {0};
+    json_open(&j, NULL, '{');
+    json_open(&j, "tables", '[');
+    for (int i = 0; i < s->ntables; i++)
+        json_table(&j, &s->tables[i]);
+    json_close(&j, ']');
+    json_objects(&j, "views", s->views, s->nviews);
+    json_objects(&j, "triggers", s->triggers, s->ntriggers);
+    json_close(&j, '}');
+    json_print(&j);
+}
+
+int cmd_show(const Schema *s, int json)
+{
+    if (json) {
+        show_json(s);
+        return 0;
+    }
     for (int i = 0; i < s->ntables; i++) {
         if (i)
             puts("");
