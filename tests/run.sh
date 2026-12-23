@@ -459,6 +459,67 @@ SQL
     contains "expected old=new"
     run 2 lint h.db --rename t=u
 
+    # ---- apply: back up and migrate in one step ----
+    sqlite3 a.db < "$tests/old.sql"
+    sqlite3 a.db "INSERT INTO users VALUES (7, 'ana@example.com', 'ana'); INSERT INTO posts VALUES (3, 7, 'hola')"
+    cp a.db a.start
+    run 1 apply a.db "$tests/new.sql"
+    contains "deleted: column users.nickname, values in 1 row"
+    contains "add --allow-data-loss to go ahead"
+    cmp -s a.db a.start || fail "apply deleted data without permission"
+    set -- a.db.backup-*
+    [ ! -e "$1" ] || fail "apply left a backup though it changed nothing"
+    run 0 apply a.db "$tests/new.sql" --allow-data-loss --backup saved.db
+    contains "backup: saved.db"
+    contains "done: a.db matches the new schema"
+    run 0 diff a.db "$tests/new.sql"
+    run 0 diff saved.db "$tests/old.sql"
+    is saved.db "SELECT nickname FROM users" ana
+    run 0 apply a.db "$tests/new.sql"
+    contains "nothing to change"
+
+    # the backup is named after the database, and no file is overwritten
+    run 0 apply a.db "$tests/old.sql" --allow-data-loss
+    contains "backup: a.db.backup-"
+    set -- a.db.backup-*
+    [ -e "$1" ] || fail "no backup"
+    cp a.db a.start
+    run 2 apply a.db "$tests/new.sql" --allow-data-loss --backup saved.db
+    contains "saved.db already exists"
+    cmp -s a.db a.start || fail "apply went ahead without its backup"
+    rm -f a.db.backup-*
+    run 0 apply a.db "$tests/new.sql" --allow-data-loss --no-backup
+    set -- a.db.backup-*
+    [ ! -e "$1" ] || fail "--no-backup made a backup"
+
+    # nothing is lost here, so no permission is needed; in WAL mode too
+    sqlite3 w.db "PRAGMA journal_mode=WAL; CREATE TABLE t(a); INSERT INTO t VALUES ('5'), ('6')" > /dev/null
+    echo "CREATE TABLE t(a TEXT NOT NULL, b INT DEFAULT 2);" > w_new.sql
+    run 0 apply w.db w_new.sql --no-backup
+    is w.db "SELECT group_concat(a || b) FROM t" 52,62
+    # but values that a new type alters need it
+    echo "CREATE TABLE t(a INTEGER NOT NULL, b INT DEFAULT 2);" > w_int.sql
+    run 1 apply w.db w_int.sql --no-backup
+    contains "changed: t.a becomes INTEGER"
+    contains "add --allow-data-loss"
+
+    # data that does not fit, and renames
+    cp c.db c.start
+    run 1 apply c.db "$tests/new.sql" --allow-data-loss
+    contains "users: 2 of 4 rows do not fit"
+    contains "nothing was changed"
+    cmp -s c.db c.start || fail "apply changed a database whose data does not fit"
+    run 0 apply h.db h_table.sql --rename t=u --no-backup
+    is h.db "SELECT z || b FROM u" x1
+
+    # not a database, a missing one is not made, and options that clash
+    run 2 apply "$tests/old.sql" "$tests/new.sql"
+    contains "apply needs a database file"
+    run 2 apply nope.db "$tests/new.sql"
+    [ ! -e nope.db ] || fail "apply made a database"
+    run 2 apply a.db "$tests/new.sql" --backup x.db --no-backup
+    run 2 check a.db "$tests/new.sql" --allow-data-loss
+
     # the database is read, never written, even when check fails or cannot run
     run 2 check missing.db u_new.sql
     run 2 check c.db "$tests/old.sql" extra

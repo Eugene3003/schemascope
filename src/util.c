@@ -92,19 +92,40 @@ char *str_take(Str *s)
     return data;
 }
 
+#ifdef _WIN32
+/* The caller frees it. */
+static wchar_t *wide_text(const char *text)
+{
+    int n = MultiByteToWideChar(CP_UTF8, 0, text, -1, NULL, 0);
+    if (n <= 0)
+        return NULL;
+    wchar_t *wide = xmalloc((size_t)n * sizeof *wide);
+    MultiByteToWideChar(CP_UTF8, 0, text, -1, wide, n);
+    return wide;
+}
+#endif
+
 FILE *fopen_utf8(const char *path, const char *mode)
 {
 #ifdef _WIN32
-    wchar_t wide_mode[8];
-    int n = MultiByteToWideChar(CP_UTF8, 0, path, -1, NULL, 0);
-    if (n <= 0 || !MultiByteToWideChar(CP_UTF8, 0, mode, -1, wide_mode, 8))
-        return NULL;
-    wchar_t *wide = xmalloc((size_t)n * sizeof *wide);
-    MultiByteToWideChar(CP_UTF8, 0, path, -1, wide, n);
-    FILE *f = _wfopen(wide, wide_mode);
+    wchar_t *wide = wide_text(path), *wide_mode = wide_text(mode);
+    FILE *f = wide && wide_mode ? _wfopen(wide, wide_mode) : NULL;
     free(wide);
+    free(wide_mode);
     return f;
 #else
     return fopen(path, mode);
+#endif
+}
+
+void remove_utf8(const char *path)
+{
+#ifdef _WIN32
+    wchar_t *wide = wide_text(path);
+    if (wide)
+        _wremove(wide);
+    free(wide);
+#else
+    remove(path);
 #endif
 }

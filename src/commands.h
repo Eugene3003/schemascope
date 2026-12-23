@@ -13,6 +13,16 @@ int cmd_lint(const Schema *s);
 /* `database` is the open database that `before` was read from. */
 int cmd_check(sqlite3 *database, const Schema *before, const Schema *after,
               const Renames *renames);
+typedef struct {
+    int allow_data_loss;
+    int no_backup;
+    const char *backup; /* NULL: a name made from the database and the time */
+} ApplyOptions;
+
+/* Migrate the database file at `path`. `specs` are the --rename arguments. */
+int cmd_apply(const char *path, const Schema *after, const char *const *specs,
+              int nspecs, const ApplyOptions *options);
+
 /* Writes to `path`, or to standard output when it is NULL. */
 int cmd_migrate(const Schema *before, const Schema *after,
                 const Renames *renames, const char *path);

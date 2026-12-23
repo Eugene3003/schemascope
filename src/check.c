@@ -3,8 +3,8 @@
  * The statements of the migration are run on a throwaway copy, so the answer is
  * what really happens. When they stop, the rows are tried one at a time to say
  * which of them are in the way. The database itself is only read. */
+#include "check.h"
 #include "commands.h"
-#include "migrate.h"
 #include "run.h"
 #include "sql.h"
 #include "util.h"
@@ -132,9 +132,11 @@ static void add_row_name(Str *out, const Key *key, sqlite3_stmt *st,
 
 /* ---- what the new schema throws away ---- */
 
-static void report_deletions(sqlite3 *db, const Schema *before,
-                             const Schema *after)
+/* Returns how many of them hold data. */
+static int report_deletions(sqlite3 *db, const Schema *before,
+                            const Schema *after)
 {
+    int lost = 0;
     for (int i = 0; i < before->ntables; i++) {
         const Table *a = &before->tables[i];
         const Table *b = schema_table(after, a->name);
@@ -145,10 +147,17 @@ static void report_deletions(sqlite3 *db, const Schema *before,
             else
                 printf("deleted: table %s, %lld row%s\n", a->name, n,
                        plural_s(n));
+            lost += n != 0;
             continue;
         }
         if (a->is_virtual || b->is_virtual)
             continue;
+        CopyColumn *copied;
+        if (!copy_columns(a, b, &copied) && count_rows(db, a->name, NULL)) {
+            printf("deleted: all rows of %s, which keeps no column\n", a->name);
+            lost++;
+        }
+        free(copied);
         for (int j = 0; j < a->ncolumns; j++) {
             const Column *c = &a->columns[j];
             const Column *d = table_column(b, c->name);
@@ -158,8 +167,10 @@ static void report_deletions(sqlite3 *db, const Schema *before,
             printf("%s %s.%s%s, values in %lld row%s\n",
                    d ? "replaced:" : "deleted: column", a->name, c->name,
                    d ? " becomes generated" : "", n, plural_s(n));
+            lost += n != 0;
         }
     }
+    return lost;
 }
 
 /* ---- values that the new types alter ---- */
@@ -200,8 +211,9 @@ static int same_value(sqlite3_stmt *a, int i, sqlite3_stmt *b, int j)
     return n == sqlite3_column_bytes(b, j) && (!n || !memcmp(x, y, (size_t)n));
 }
 
-/* Compare one converted column, row by row, before and after. */
-static void report_column(sqlite3 *source, sqlite3 *copy, const Table *a,
+/* Compare one converted column, row by row, before and after. Returns whether
+ * any value changes. */
+static int report_column(sqlite3 *source, sqlite3 *copy, const Table *a,
                           const Table *b, const Column *from, const Column *to,
                           const Key *key)
 {
@@ -251,12 +263,14 @@ static void report_column(sqlite3 *source, sqlite3 *copy, const Table *a,
     sqlite3_finalize(is);
     free(old.data);
     free(new.data);
+    return changed > 0;
 }
 
-static void report_changes(sqlite3 *source, sqlite3 *copy,
-                           const Schema *before, const Schema *after,
-                           const Plan *plan)
+/* Returns how many columns have values that change. */
+static int report_changes(sqlite3 *source, sqlite3 *copy, const Schema *before,
+                          const Schema *after, const Plan *plan)
 {
+    int altered = 0;
     for (int i = 0; i < after->ntables; i++) {
         const Table *b = &after->tables[i];
         if (plan->changes[i] != REBUILD)
@@ -267,10 +281,11 @@ static void report_changes(sqlite3 *source, sqlite3 *copy,
             const Column *to = &b->columns[j];
             const Column *from = table_column(a, to->name);
             if (from && !to->generated && converts_values(a, from, b, to))
-                report_column(source, copy, a, b, from, to, &key);
+                altered += report_column(source, copy, a, b, from, to, &key);
         }
         free(key.names);
     }
+    return altered;
 }
 
 /* ---- foreign keys that the migration would break ---- */
@@ -555,7 +570,7 @@ static long long find_refused_rows(sqlite3 *source, const Schema *before,
     return result;
 }
 
-/* ---- the command ---- */
+/* ---- the rehearsal ---- */
 
 /* The database as it is once renamed: a copy to read, so that old and new
  * rows go by the same names. NULL after saying why. */
@@ -569,60 +584,75 @@ static sqlite3 *renamed_copy(sqlite3 *database, const Plan *plan)
     return NULL;
 }
 
-int cmd_check(sqlite3 *database, const Schema *before, const Schema *after,
-              const Renames *renames)
+int rehearse(sqlite3 *database, const Schema *after, const Renames *renames,
+             const Plan *plan, Rehearsal *result)
 {
-    Plan plan;
-    if (plan_make(before, after, renames, &plan) != 0)
-        return 2;
-    if (plan.nothing) {
-        puts("nothing to change");
-        plan_free(&plan);
-        return 0;
-    }
+    *result = (Rehearsal){0};
+    const Schema *before = plan->old;
     sqlite3 *source = database, *renamed = NULL;
     if (renames->count) {
-        source = renamed = renamed_copy(database, &plan);
-        if (!source) {
-            plan_free(&plan);
-            return 2;
-        }
-        before = plan.old;
+        source = renamed = renamed_copy(database, plan);
+        if (!source)
+            return -1;
     }
-    report_deletions(source, before, after);
-    for (int i = 0; i < plan.nhints; i++)
-        printf("hint: %s\n", plan.hints[i]);
+    result->loses = report_deletions(source, before, after);
+    for (int i = 0; i < plan->nhints; i++)
+        printf("hint: %s\n", plan->hints[i]);
+    if (plan->unchecked)
+        puts("note: foreign keys are not checked, because the new schema has a "
+             "foreign key mismatch");
 
-    int code = 2;
+    int status = -1;
     sqlite3 *copy = db_temporary();
-    if (copy && db_copy(copy, database) == 0) {
+    if (copy && db_copy(copy, database) == 0 && make(copy, PLAN_BEGIN) == 0) {
+        status = 0;
         char *statement = NULL, *error = NULL;
-        if (db_run(copy, plan.sql.data, &statement, &error) == 0) {
-            report_changes(source, copy, before, after, &plan);
-            puts("every row fits: the migration would succeed");
-            if (plan.by_hand)
-                puts("a changed virtual table is left for you to migrate");
-            code = plan.by_hand;
+        if (db_run(copy, plan->sql.data, &statement, &error) == 0) {
+            result->fits = 1;
+            result->loses += report_changes(source, copy, before, after, plan);
+        } else if (!strncmp(statement, "INSERT INTO schemascope_check", 29)) {
+            report_broken_keys(source, copy, before, after);
         } else {
-            code = 1;
-            if (!strncmp(statement, "INSERT INTO schemascope_check", 29)) {
-                report_broken_keys(source, copy, before, after);
-            } else {
-                long long refused =
-                    find_refused_rows(source, before, after, &plan);
-                if (refused < 0)
-                    code = 2;
-                else if (!refused)
-                    printf("SQLite says: %s\n", error);
-            }
-            if (code == 1)
-                puts("the migration would stop and change nothing");
+            long long refused =
+                find_refused_rows(source, before, after, plan);
+            if (refused < 0)
+                status = -1;
+            else if (!refused)
+                printf("SQLite says: %s\n", error);
         }
         free(statement);
         free(error);
     }
     sqlite3_close(copy);
     sqlite3_close(renamed);
+    return status;
+}
+
+/* ---- the command ---- */
+
+int cmd_check(sqlite3 *database, const Schema *before, const Schema *after,
+              const Renames *renames)
+{
+    Plan plan;
+    if (plan_make(before, after, renames, &plan) != 0)
+        return 2;
+
+    int code = 2;
+    Rehearsal rehearsal;
+    if (plan.nothing) {
+        puts("nothing to change");
+        code = 0;
+    } else if (rehearse(database, after, renames, &plan, &rehearsal) == 0) {
+        if (rehearsal.fits) {
+            puts("every row fits: the migration would succeed");
+            if (plan.by_hand)
+                puts("a changed virtual table is left for you to migrate");
+            code = plan.by_hand;
+        } else {
+            puts("the migration would stop and change nothing");
+            code = 1;
+        }
+    }
     plan_free(&plan);
     return code;
 }

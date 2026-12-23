@@ -1,8 +1,13 @@
 # schemascope
 
-Keep a SQLite database in step with its schema. See what is in one, what
-changed, what looks wrong, whether its data fits a new schema, and get the SQL
-that updates it. A small command-line tool written in C.
+Keep a SQLite database in step with its schema. You edit `schema.sql`;
+schemascope shows what changed, says whether your data fits, and updates the
+database with a backup behind it. A small command-line tool written in C.
+
+```sh
+schemascope check app.db schema.sql    # will it work?
+schemascope apply app.db schema.sql    # do it
+```
 
 ```
 schemascope show <schema>            list tables, columns, keys and indexes
@@ -10,6 +15,7 @@ schemascope diff <old> <new>         what changed from old to new
 schemascope lint <schema>            find common design mistakes
 schemascope check <database> <new>   will its data fit that schema?
 schemascope migrate <old> <new>      write the SQL that turns old into new
+schemascope apply <database> <new>   back the database up and migrate it
 ```
 
 `<schema>`, `<old>` and `<new>` are database files or SQL scripts.
@@ -65,9 +71,31 @@ values that a new column type would alter (`'007' -> 7`) and foreign keys that
 would end up pointing nowhere. The copy is made in a temporary file, so it needs
 about as much free space as the database.
 
+## apply
+
+Does the whole thing: locks the database against other writers, rehearses the
+migration on a copy, backs the database up, migrates it and checks the result.
+
+```console
+$ schemascope apply app.db schema.sql
+deleted: column users.nickname, values in 4 rows
+nothing was changed: add --allow-data-loss to go ahead
+
+$ schemascope apply app.db schema.sql --allow-data-loss
+deleted: column users.nickname, values in 4 rows
+backup: app.db.backup-20261223-182319
+done: app.db matches the new schema
+```
+
+- Anything that would delete data, or alter it as a new column type does, needs
+  `--allow-data-loss`.
+- The backup goes next to the database, or where `--backup <file>` says.
+  `--no-backup` leaves it out. No existing file is overwritten.
+- If it cannot finish, the database is as it was.
+
 ## migrate
 
-Writes the SQL that brings a database up to date with a schema and keeps its
+The same migration as a script, to read, keep or run elsewhere. Writes the SQL that brings a database up to date with a schema and keeps its
 rows. It only writes: nothing changes until you run the file yourself.
 
 ```console
@@ -155,8 +183,8 @@ table books (without rowid)
 
 | Code | Meaning |
 |------|---------|
-| 0 | nothing to report, the data fits (`check`), or the SQL was written |
-| 1 | differences (`diff`), problems (`lint`), data that does not fit (`check`), or something left to you |
+| 0 | nothing to report, the data fits (`check`), the SQL was written, or the database was migrated |
+| 1 | differences (`diff`), problems (`lint`), data that does not fit, permission needed (`apply`), or something left to you |
 | 2 | wrong usage, or a file could not be read or written |
 
 A CI job can run `schemascope diff schema.sql app.db` and fail when the
@@ -164,7 +192,7 @@ database has drifted from the script.
 
 ## Files you do not trust
 
-- Database files are opened read-only.
+- Database files are opened read-only, except the one `apply` migrates.
 - SQL scripts run in a database that exists only in memory. `ATTACH` and
   `VACUUM INTO` are blocked, so a script cannot create or change files. It can
   still use a lot of time or memory.
@@ -213,7 +241,7 @@ The Windows program is linked statically, so `schemascope.exe` runs on its own.
 | `src/sql.c` | splits and compares SQL text |
 | `src/run.c` | opens databases safely, copies them, runs statements |
 | `src/rename.c` | reads `--rename` and applies it to the old schema |
-| `src/show.c`, `diff.c`, `lint.c`, `check.c`, `migrate.c` | one command each |
+| `src/show.c`, `diff.c`, `lint.c`, `check.c`, `migrate.c`, `apply.c` | one command each |
 | `tests/run.sh` | fixed cases |
 | `tests/random_migrations.py` | random schemas with rows, migrated and verified |
 

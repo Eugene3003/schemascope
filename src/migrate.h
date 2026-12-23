@@ -9,8 +9,12 @@
 /* What a table of the new schema needs, in the order the statements do it. */
 typedef enum { KEEP, REBUILD, ADD_COLUMNS, CREATE, BY_HAND } Change;
 
+/* What goes before and after the statements of a plan. */
+#define PLAN_BEGIN "PRAGMA foreign_keys=OFF;\nBEGIN IMMEDIATE;\n"
+#define PLAN_END "COMMIT;\n"
+
 typedef struct {
-    Str sql;          /* the statements and comments; no shell commands */
+    Str sql;          /* the statements and comments of one transaction */
     Str prelude;      /* the part of them that renames, empty without renames */
     char **warnings;  /* what is lost or altered */
     int nwarnings;
@@ -19,6 +23,7 @@ typedef struct {
     Change *changes;  /* one for each table of the new schema */
     int nothing;      /* the two say the same */
     int by_hand;      /* something is left for a person to do */
+    int unchecked;    /* SQLite cannot check the new foreign keys */
 
     /* The schema the statements after the prelude start from: the one given,
      * or with renames `bare`, which has no views and triggers left. */

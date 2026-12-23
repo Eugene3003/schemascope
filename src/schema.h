@@ -71,6 +71,10 @@ typedef struct {
     int control_names; /* a name holds control characters, shown here as ? */
 } Schema;
 
+/* 1: a database file (an empty file is an empty database), 0: something else,
+ * -1: it cannot be read, and the reason has been printed. */
+int schema_file_is_database(const char *path);
+
 /* Open a database file read-only, or run an SQL script into a database in
  * memory. NULL after saying why. */
 sqlite3 *schema_open(const char *path);

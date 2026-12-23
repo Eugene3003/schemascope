@@ -10,7 +10,7 @@
 #include <io.h>
 #endif
 
-#define VERSION "0.4.0"
+#define VERSION "0.5.0"
 
 static const char USAGE[] =
     "Usage: schemascope show <schema>        list what is in a database\n"
@@ -20,11 +20,126 @@ static const char USAGE[] =
     "                                        would its data fit that schema?\n"
     "       schemascope migrate <old> <new> [-o <file>]\n"
     "                                        write SQL that turns old into new\n"
+    "       schemascope apply <database> <new>\n"
+    "                                        back it up and migrate it\n"
     "\n"
     "<schema>, <old> and <new> are SQLite database files or SQL scripts.\n"
-    "diff, check and migrate take --rename old=new for a renamed table and\n"
-    "--rename table.column=new for a renamed column, as often as needed.\n"
+    "diff, check, migrate and apply take --rename old=new for a renamed table\n"
+    "and --rename table.column=new for a renamed column, as often as needed.\n"
+    "apply also takes --allow-data-loss, --backup <file> and --no-backup.\n"
     "Exit code: 0 nothing to report, 1 differences or problems, 2 error.\n";
+
+typedef enum { SHOW, LINT, DIFF, CHECK, MIGRATE, APPLY, UNKNOWN } Command;
+
+typedef struct {
+    Command command;
+    const char *files[2];
+    const char *output;   /* migrate -o */
+    const char **renames; /* the values of --rename */
+    int nrenames;
+    ApplyOptions apply;
+} Arguments;
+
+static Command command_named(const char *name)
+{
+    static const char *const names[] = {"show",  "lint",    "diff",
+                                        "check", "migrate", "apply"};
+    for (int i = 0; i < UNKNOWN; i++)
+        if (!strcmp(name, names[i]))
+            return (Command)i;
+    return UNKNOWN;
+}
+
+/* Returns 0, or -1 when the command line makes no sense. `renames` has room
+ * for argc entries. */
+static int parse(int argc, char **argv, const char **renames, Arguments *a)
+{
+    *a = (Arguments){.command = command_named(argc > 1 ? argv[1] : ""),
+                     .renames = renames};
+    if (a->command == UNKNOWN)
+        return -1;
+    int wanted = a->command == SHOW || a->command == LINT ? 1 : 2;
+    int applying = a->command == APPLY;
+    ApplyOptions *how = &a->apply;
+
+    int nfiles = 0;
+    for (int i = 2; i < argc; i++) {
+        const char *arg = argv[i];
+        const char *value = i + 1 < argc ? argv[i + 1] : NULL;
+        if (a->command == MIGRATE && !a->output && value && !strcmp(arg, "-o"))
+            a->output = argv[++i];
+        else if (wanted == 2 && value && !strcmp(arg, "--rename"))
+            renames[a->nrenames++] = argv[++i];
+        else if (applying && !strcmp(arg, "--allow-data-loss"))
+            how->allow_data_loss = 1;
+        else if (applying && !how->backup && !strcmp(arg, "--no-backup"))
+            how->no_backup = 1;
+        else if (applying && value && !how->backup && !how->no_backup &&
+                 !strcmp(arg, "--backup"))
+            how->backup = argv[++i];
+        else if ((arg[0] == '-' && arg[1]) || nfiles == wanted)
+            return -1;
+        else
+            a->files[nfiles++] = arg;
+    }
+    return nfiles == wanted ? 0 : -1;
+}
+
+static int write_migration(const Schema *before, const Schema *after,
+                           const Renames *renames, const char *output)
+{
+#ifdef _WIN32
+    if (!output) /* keep line ends as they are inside SQL strings */
+        _setmode(_fileno(stdout), _O_BINARY);
+#endif
+    return cmd_migrate(before, after, renames, output);
+}
+
+/* Read the schemas the command wants, then run it. */
+static int run(const Arguments *a)
+{
+    Schema first = {0}, second = {0};
+    Renames renames = {0};
+    int code = 2;
+
+    if (a->command == APPLY) {
+        /* it reads the database itself, once it has locked it */
+        if (schema_load(a->files[1], &second) == 0)
+            code = cmd_apply(a->files[0], &second, a->renames, a->nrenames,
+                             &a->apply);
+        schema_free(&second);
+        return code;
+    }
+
+    /* check goes on to read the rows, so it keeps the database open */
+    sqlite3 *database = schema_open(a->files[0]);
+    int loaded = database && schema_read(database, a->files[0], &first) == 0;
+    if (a->command != CHECK) {
+        sqlite3_close(database);
+        database = NULL;
+    }
+    if (loaded && a->files[1])
+        loaded = schema_load(a->files[1], &second) == 0 &&
+                 renames_parse(&renames, a->renames, a->nrenames, &first,
+                               &second) == 0;
+
+    if (loaded && a->command == SHOW)
+        code = cmd_show(&first);
+    else if (loaded && a->command == LINT)
+        code = cmd_lint(&first);
+    else if (loaded && a->command == DIFF)
+        code = cmd_diff(&first, &second, &renames);
+    else if (loaded && a->command == CHECK)
+        code = cmd_check(database, &first, &second, &renames);
+    else if (loaded && a->command == MIGRATE)
+        code = write_migration(&first, &second, &renames, a->output);
+
+    sqlite3_close(database);
+    renames_free(&renames);
+    schema_free(&first);
+    schema_free(&second);
+    return code;
+}
 
 #ifdef _WIN32
 static UINT old_code_page;
@@ -65,73 +180,23 @@ int main(int argc, char **argv)
         atexit(restore_code_page);
 #endif
 
-    const char *command = argc > 1 ? argv[1] : "";
-    if (argc == 2 && (!strcmp(command, "--help") || !strcmp(command, "-h"))) {
+    const char *first = argc == 2 ? argv[1] : "";
+    if (!strcmp(first, "--help") || !strcmp(first, "-h")) {
         fputs(USAGE, stdout);
         return 0;
     }
-    if (argc == 2 && !strcmp(command, "--version")) {
+    if (!strcmp(first, "--version")) {
         printf("schemascope %s (SQLite %s)\n", VERSION, sqlite3_libversion());
         return 0;
     }
 
-    int migrating = !strcmp(command, "migrate");
-    int checking = !strcmp(command, "check");
-    int wanted = !strcmp(command, "show") || !strcmp(command, "lint") ? 1
-                 : !strcmp(command, "diff") || migrating || checking ? 2
-                                                                     : 0;
-    const char *files[2] = {0}, *output = NULL;
-    const char **specs = xmalloc((size_t)argc * sizeof *specs);
-    int nfiles = 0, nspecs = 0, usage = !wanted;
-    for (int i = 2; i < argc && !usage; i++) {
-        const char *arg = argv[i];
-        if (migrating && !output && !strcmp(arg, "-o") && i + 1 < argc)
-            output = argv[++i];
-        else if (wanted == 2 && !strcmp(arg, "--rename") && i + 1 < argc)
-            specs[nspecs++] = argv[++i];
-        else if ((arg[0] == '-' && arg[1]) || nfiles == wanted)
-            usage = 1;
-        else
-            files[nfiles++] = arg;
-    }
-    if (usage || nfiles != wanted) {
+    const char **renames = xmalloc((size_t)argc * sizeof *renames);
+    Arguments arguments;
+    int code = 2;
+    if (parse(argc, argv, renames, &arguments) != 0)
         fputs(USAGE, stderr);
-        return 2;
-    }
-
-    Schema first = {0}, second = {0};
-    sqlite3 *database = NULL; /* kept open for check, which reads its rows */
-    int loaded, code = 2;
-    if (checking) {
-        database = schema_open(files[0]);
-        loaded = database && schema_read(database, files[0], &first) == 0;
-    } else {
-        loaded = schema_load(files[0], &first) == 0;
-    }
-    Renames renames = {0};
-    if (loaded && wanted == 2)
-        loaded = schema_load(files[1], &second) == 0 &&
-                 renames_parse(&renames, specs, nspecs, &first, &second) == 0;
-    if (loaded) {
-        if (migrating) {
-#ifdef _WIN32
-            if (!output) /* keep line ends as they are inside SQL strings */
-                _setmode(_fileno(stdout), _O_BINARY);
-#endif
-            code = cmd_migrate(&first, &second, &renames, output);
-        } else if (checking)
-            code = cmd_check(database, &first, &second, &renames);
-        else if (wanted == 2)
-            code = cmd_diff(&first, &second, &renames);
-        else if (!strcmp(command, "show"))
-            code = cmd_show(&first);
-        else
-            code = cmd_lint(&first);
-    }
-    sqlite3_close(database);
-    renames_free(&renames);
-    free(specs);
-    schema_free(&first);
-    schema_free(&second);
+    else
+        code = run(&arguments);
+    free(renames);
     return code;
 }

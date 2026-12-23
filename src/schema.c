@@ -7,9 +7,7 @@
 
 /* ---- opening ---- */
 
-/* 1: a database file (an empty file is an empty database), 0: something else,
- * -1: it cannot be read, and the reason has been printed. */
-static int is_database(const char *path)
+int schema_file_is_database(const char *path)
 {
     FILE *f = fopen_utf8(path, "rb");
     if (!f) {
@@ -418,7 +416,7 @@ static void attach_index_sql(Schema *s, Object *indexes, int count)
 
 sqlite3 *schema_open(const char *path)
 {
-    int database = is_database(path);
+    int database = schema_file_is_database(path);
     if (database < 0)
         return NULL;
     return database ? open_database(path) : open_script(path);

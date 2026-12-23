@@ -32,7 +32,8 @@ void str_add(Str *s, const char *text);
 void str_addf(Str *s, const char *format, ...);
 char *str_take(Str *s); /* the text, never NULL; the caller frees it */
 
-/* fopen() that takes a UTF-8 path on every system. */
+/* fopen() and remove() that take a UTF-8 path on every system. */
 FILE *fopen_utf8(const char *path, const char *mode);
+void remove_utf8(const char *path);
 
 #endif

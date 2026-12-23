@@ -4,7 +4,7 @@
     python tests/random_migrations.py ./schemascope [cases] [first seed]
 
 For every case: `check` says whether the data fits without touching the
-database, and running the script of `migrate` agrees with it. A migration that
+database, and running the script of `migrate`, or `apply`, agrees with it. A migration that
 succeeds leaves no difference and keeps every row and column it should. One
 that fails changes nothing, for a reason the data really can cause.
 
@@ -28,6 +28,10 @@ NEW_TABLES = ["cliente", "orden 2024"]
 NEW_COLUMNS = ["fecha", "clave", "monto", "detalle largo"]
 TYPES = ["INTEGER", "TEXT", "REAL", "BLOB", "", "NUMERIC", "VARCHAR(10)", "INT"]
 STRICT_TYPES = ["INTEGER", "TEXT", "REAL", "BLOB", "ANY", "INT"]
+
+# a line of `check` saying that data is deleted or altered
+LOSS = re.compile(r"^(deleted|replaced|changed): .*?\b[1-9]\d* (row|value)s?\b",
+                  re.MULTILINE)
 
 # what a refused migration may say: each is something the rows can cause
 EXPECTED = ("NOT NULL constraint failed", "UNIQUE constraint failed",
@@ -586,11 +590,18 @@ class Runner:
         if everything(path) != whole:
             raise Problem("check changed the database")
 
-        code, _, err = self.scope(d, "migrate", "app.db", "new.sql",
-                                  "-o", "m.sql", *specs)
-        if code != 0:
-            raise Problem("migrate exit %d: %s" % (code, err))
-        code, _, err = self.run([self.shell, "app.db", ".read m.sql"], d)
+        if rng.random() < 0.4:
+            how = self.apply(d, path, specs, verdict, report, whole)
+            if how:
+                return how
+            code = 0
+        else:
+            how = "by script"
+            code, _, err = self.scope(d, "migrate", "app.db", "new.sql",
+                                      "-o", "m.sql", *specs)
+            if code != 0:
+                raise Problem("migrate exit %d: %s" % (code, err))
+            code, _, err = self.run([self.shell, "app.db", ".read m.sql"], d)
         if code != 0:
             line = err.strip().splitlines()[0] if err.strip() else "?"
             reason = next((e for e in EXPECTED if e in line), None)
@@ -618,6 +629,31 @@ class Runner:
         if out.strip() != "-- nothing to change":
             raise Problem("a second migration is not empty:\n" + out)
         return "migrated with renames" if specs else "migrated"
+
+    def apply(self, d, path, specs, verdict, report, whole):
+        """`apply` in place of the script. Returns what happened when it
+        refused, or None when it went through."""
+        args = ["apply", "app.db", "new.sql", "--no-backup", *specs]
+        code, out, err = self.scope(d, *args)
+        loses = bool(LOSS.search(report))
+        if code == 0:
+            if loses:
+                raise Problem("apply lost data without permission:\n" + report)
+            if verdict != 0:
+                raise Problem("apply went through, check did not:\n" + report)
+            return None
+        if code != 1 or "nothing was changed" not in out:
+            raise Problem("apply exit %d:\n%s%s" % (code, out, err))
+        if everything(path) != whole:
+            raise Problem("apply refused but changed the database")
+        if verdict != 0:
+            return "apply refused: the data does not fit"
+        if "--allow-data-loss" not in out:
+            raise Problem("apply refused what check accepted:\n" + out)
+        code, out, err = self.scope(d, *args, "--allow-data-loss")
+        if code != 0:
+            raise Problem("apply exit %d:\n%s%s" % (code, out, err))
+        return None
 
 
 def main():

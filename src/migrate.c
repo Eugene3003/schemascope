@@ -619,6 +619,7 @@ static KeyCheck choose_key_check(const Migration *m)
     if (schema_has_key_mismatch(m->after)) {
         warn(m, "foreign keys are not checked, because the new schema has a "
                 "foreign key mismatch (see schemascope lint)");
+        m->plan->unchecked = 1;
         return NO_CHECK;
     }
     return schema_has_key_mismatch(m->before) ? NONE_BROKEN : NO_MORE_BROKEN;
@@ -783,8 +784,6 @@ static void write_statements(Migration *m)
         put(m, "-- nothing to change\n");
         return;
     }
-    put(m, "PRAGMA foreign_keys=OFF;\n"
-           "BEGIN IMMEDIATE;\n");
     if (m->plan->prelude.len)
         put(m, m->plan->prelude.data);
     KeyCheck check = tables_change ? choose_key_check(m) : NO_CHECK;
@@ -796,7 +795,6 @@ static void write_statements(Migration *m)
     create_indexes(m);
     create_views_and_triggers(m);
     check_broken_keys(m, check);
-    put(m, "COMMIT;\nPRAGMA foreign_keys=ON;\n");
 }
 
 int plan_make(const Schema *before, const Schema *after,
@@ -884,9 +882,13 @@ int cmd_migrate(const Schema *before, const Schema *after,
         fprintf(stderr, "schemascope: warning: %s\n", plan.warnings[i]);
     for (int i = 0; i < plan.nhints; i++)
         fprintf(stderr, "schemascope: hint: %s\n", plan.hints[i]);
-    if (!plan.nothing)
+    if (!plan.nothing) {
         fputs(SHELL_HEADER, out);
+        fputs(PLAN_BEGIN, out);
+    }
     fputs(plan.sql.data, out);
+    if (!plan.nothing)
+        fputs(PLAN_END "PRAGMA foreign_keys=ON;\n", out);
 
     int by_hand = plan.by_hand;
     plan_free(&plan);
