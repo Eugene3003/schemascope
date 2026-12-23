@@ -176,45 +176,19 @@ void renames_sql(const Renames *r, Str *out)
     }
 }
 
-static int make(sqlite3 *db, const char *sql, char **why)
-{
-    char *statement = NULL, *error = NULL;
-    if (!sql || db_run(db, sql, &statement, &error) == 0)
-        return 0;
-    free(statement);
-    *why = error;
-    return -1;
-}
-
 /* Build the old schema again in memory and rename there, so that SQLite itself
  * rewrites every definition that mentions a renamed name. */
-static sqlite3 *replay(const Renames *r, const Schema *s, int with_views,
+static sqlite3 *replay(const Renames *r, const Schema *s, int views,
                        char **why)
 {
-    sqlite3 *db = NULL;
-    if (sqlite3_open(":memory:", &db) != SQLITE_OK) {
-        *why = xstrdup(sqlite3_errmsg(db));
-        sqlite3_close(db);
+    sqlite3 *db = schema_rebuild(s, views, why);
+    if (!db)
         return NULL;
-    }
-    db_harden(db);
-
-    int failed = 0;
-    for (int i = 0; i < s->ntables && !failed; i++) {
-        const Table *t = &s->tables[i];
-        failed = make(db, t->sql, why);
-        for (int j = 0; j < t->nindexes && !failed; j++)
-            failed = make(db, t->indexes[j].sql, why);
-    }
-    for (int i = 0; with_views && i < s->nviews && !failed; i++)
-        failed = make(db, s->views[i].sql, why);
-    for (int i = 0; with_views && i < s->ntriggers && !failed; i++)
-        failed = make(db, s->triggers[i].sql, why);
-
     Str sql = {0};
     renames_sql(r, &sql);
-    if (!failed && sql.len)
-        failed = make(db, sql.data, why);
+    char *statement = NULL;
+    int failed = sql.len && db_run(db, sql.data, &statement, why) != 0;
+    free(statement);
     free(sql.data);
     if (!failed)
         return db;
@@ -228,7 +202,6 @@ int renames_apply(const Renames *r, const Schema *before, Schema *out)
     sqlite3 *db = replay(r, before, 1, &why);
     if (!db) { /* a broken view or trigger stops a rename: leave them out */
         free(why);
-        why = NULL;
         db = replay(r, before, 0, &why);
     }
     if (!db) {

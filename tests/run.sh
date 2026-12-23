@@ -520,6 +520,55 @@ SQL
     run 2 apply a.db "$tests/new.sql" --backup x.db --no-backup
     run 2 check a.db "$tests/new.sql" --allow-data-loss
 
+    # ---- --set: values for new and converted columns ----
+    cat > s_setup.sql <<'SQL'
+CREATE TABLE cities(id INTEGER PRIMARY KEY, name TEXT);
+CREATE TABLE people(id INTEGER PRIMARY KEY, first TEXT, last TEXT, city_id INT, price REAL);
+INSERT INTO cities VALUES (1, 'Lima'), (2, 'Quito');
+INSERT INTO people VALUES (1, 'Ana', 'Ruiz', 2, 12.5), (2, 'Luis', 'Paz', 1, 0.1);
+SQL
+    echo "CREATE TABLE cities(id INTEGER PRIMARY KEY, name TEXT); CREATE TABLE people(id INTEGER PRIMARY KEY, full_name TEXT NOT NULL, city TEXT NOT NULL, price INTEGER);" > s_new.sql
+    sqlite3 s.db < s_setup.sql
+    run 1 check s.db s_new.sql
+    contains "give people.full_name a value with --set people.full_name=EXPRESSION"
+    set -- --set "people.full_name=first || ' ' || last" \
+        --set "people.city=(SELECT name FROM cities WHERE cities.id = people.city_id)" \
+        --set "people.price=CAST(round(price * 100) AS INTEGER) -- cents"
+    run 0 check s.db s_new.sql "$@"
+    contains "set: people.city in 2 rows"
+    contains "every row fits"
+    apply s.db s_new.sql "$@"
+    is s.db "SELECT group_concat(full_name || city || price, ' ') FROM people" "Ana RuizQuito1250 Luis PazLima10"
+    # with nothing else to change, it updates the values
+    run 0 apply s.db s_new.sql --set "people.city=upper(city)" --no-backup
+    is s.db "SELECT group_concat(city) FROM people" "QUITO,LIMA"
+
+    # an expression may look things up in a table that goes away
+    sqlite3 s2.db < s_setup.sql
+    echo "CREATE TABLE people(id INTEGER PRIMARY KEY, city TEXT);" > s2_new.sql
+    apply s2.db s2_new.sql --set "people.city=(SELECT name FROM cities WHERE cities.id = city_id)"
+    is s2.db "SELECT group_concat(city) FROM people" "Quito,Lima"
+
+    # and each table sees the others as they were, in any order
+    sqlite3 x.db "CREATE TABLE a(id INTEGER PRIMARY KEY, x); CREATE TABLE b(id INTEGER PRIMARY KEY, y); INSERT INTO a VALUES (1, 'left'); INSERT INTO b VALUES (1, 'right')"
+    echo "CREATE TABLE a(id INTEGER PRIMARY KEY, x); CREATE TABLE b(id INTEGER PRIMARY KEY, y);" > x_new.sql
+    apply x.db x_new.sql --set "a.x=(SELECT y FROM b WHERE b.id = a.id)" \
+        --set "b.y=(SELECT x FROM a WHERE a.id = b.id)"
+    is x.db "SELECT x || y FROM a, b" rightleft
+
+    # expressions that could lose rows or run something else are refused
+    run 2 check s.db s_new.sql --set "people.price=count(*)"
+    contains "misuse of aggregate"
+    run 2 check s.db s_new.sql --set "people.price=1) FROM people; DELETE FROM people; SELECT (1"
+    contains "parentheses do not match"
+    run 2 check s.db s_new.sql --set "people.price=1) UNION SELECT (2"
+    run 2 check s.db s_new.sql --set "people.nothing=1"
+    contains "the new schema has no such column"
+    run 2 check s.db s_new.sql --set "people.price=nope"
+    contains "no such column: nope"
+    run 2 diff s.db s_new.sql --set "people.price=1"
+    is s.db "SELECT count(*) FROM people" 2
+
     # the database is read, never written, even when check fails or cannot run
     run 2 check missing.db u_new.sql
     run 2 check c.db "$tests/old.sql" extra

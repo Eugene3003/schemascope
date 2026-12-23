@@ -492,6 +492,44 @@ static void free_table(Table *t)
     free(t->sql);
 }
 
+static int make(sqlite3 *db, const char *sql, char **why)
+{
+    char *statement = NULL, *error = NULL;
+    if (!sql || db_run(db, sql, &statement, &error) == 0)
+        return 0;
+    free(statement);
+    *why = error;
+    return -1;
+}
+
+sqlite3 *schema_rebuild(const Schema *s, int views, char **why)
+{
+    sqlite3 *db = NULL;
+    *why = NULL;
+    if (sqlite3_open(":memory:", &db) != SQLITE_OK) {
+        *why = xstrdup(sqlite3_errmsg(db));
+        sqlite3_close(db);
+        return NULL;
+    }
+    db_harden(db);
+
+    int failed = 0;
+    for (int i = 0; i < s->ntables && !failed; i++) {
+        const Table *t = &s->tables[i];
+        failed = make(db, t->sql, why);
+        for (int j = 0; j < t->nindexes && !failed; j++)
+            failed = make(db, t->indexes[j].sql, why);
+    }
+    for (int i = 0; views && i < s->nviews && !failed; i++)
+        failed = make(db, s->views[i].sql, why);
+    for (int i = 0; views && i < s->ntriggers && !failed; i++)
+        failed = make(db, s->triggers[i].sql, why);
+    if (!failed)
+        return db;
+    sqlite3_close(db);
+    return NULL;
+}
+
 void schema_free(Schema *s)
 {
     for (int i = 0; i < s->ntables; i++)

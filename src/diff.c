@@ -209,17 +209,23 @@ static void print_renames(const Renames *renames)
 }
 
 int cmd_diff(const Schema *before, const Schema *after,
-             const Renames *renames)
+             const Instructions *told)
 {
+    Renames renames = {0};
     Schema renamed = {0};
-    if (renames->count) {
-        if (renames_apply(renames, before, &renamed) != 0)
+    if (renames_parse(&renames, told->renames, told->nrenames, before,
+                      after) != 0)
+        return 2;
+    if (renames.count) {
+        if (renames_apply(&renames, before, &renamed) != 0) {
+            renames_free(&renames);
             return 2;
-        print_renames(renames);
+        }
+        print_renames(&renames);
         before = &renamed;
     }
     /* Separate statements: they print, so their order matters. */
-    int changes = renames->count + diff_tables(before, after);
+    int changes = renames.count + diff_tables(before, after);
     changes += diff_objects("view", before->views, before->nviews,
                             after->views, after->nviews);
     changes += diff_objects("trigger", before->triggers, before->ntriggers,
@@ -227,5 +233,6 @@ int cmd_diff(const Schema *before, const Schema *after,
     if (!changes)
         puts("no differences");
     schema_free(&renamed);
+    renames_free(&renames);
     return changes ? 1 : 0;
 }

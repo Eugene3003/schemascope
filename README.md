@@ -93,6 +93,22 @@ done: app.db matches the new schema
   `--no-backup` leaves it out. No existing file is overwritten.
 - If it cannot finish, the database is as it was.
 
+## Filling columns
+
+A new `NOT NULL` column needs a value, and a changed one may need converting.
+`--set table.column=expression` gives it, from the columns of the old row:
+
+```sh
+schemascope apply app.db schema.sql --allow-data-loss \
+    --set "people.full_name=first || ' ' || last" \
+    --set "orders.cents=CAST(round(total * 100) AS INTEGER)"
+```
+
+The table and column are named as the new schema has them; the expression reads
+the old ones, under their new names if renamed. A subquery sees every table as
+it was. Aggregates are refused, since they would fold the rows into one.
+`check` and `migrate` take `--set` too.
+
 ## migrate
 
 The same migration as a script, to read, keep or run elsewhere. Writes the SQL that brings a database up to date with a schema and keeps its
@@ -140,7 +156,7 @@ What it cannot do:
 
 - A changed virtual table (FTS5 and the like) is only reported, and the exit
   code is 1.
-- It migrates the schema, not data: rows added by the new script are ignored.
+- Rows that the new script inserts are ignored: it is the schema that is read.
 
 ## lint
 
@@ -241,6 +257,7 @@ The Windows program is linked statically, so `schemascope.exe` runs on its own.
 | `src/sql.c` | splits and compares SQL text |
 | `src/run.c` | opens databases safely, copies them, runs statements |
 | `src/rename.c` | reads `--rename` and applies it to the old schema |
+| `src/fill.c` | reads `--set` and checks its expressions |
 | `src/show.c`, `diff.c`, `lint.c`, `check.c`, `migrate.c`, `apply.c` | one command each |
 | `tests/run.sh` | fixed cases |
 | `tests/random_migrations.py` | random schemas with rows, migrated and verified |

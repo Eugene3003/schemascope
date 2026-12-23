@@ -14,6 +14,12 @@ size_t sql_statement_length(char *script);
 /* In a normalized text the tokens are separated by this. */
 #define SQL_SEPARATOR '\x1f'
 
+/* Control characters other than tabs and line ends. */
+int sql_has_control(const char *sql);
+
+/* Does every parenthesis close, and none before it opens? */
+int sql_parentheses_match(const char *sql);
+
 /* Skip white space and comments. */
 const char *sql_skip_blank(const char *p);
 

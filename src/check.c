@@ -134,7 +134,7 @@ static void add_row_name(Str *out, const Key *key, sqlite3_stmt *st,
 
 /* Returns how many of them hold data. */
 static int report_deletions(sqlite3 *db, const Schema *before,
-                            const Schema *after)
+                            const Schema *after, const Fills *fills)
 {
     int lost = 0;
     for (int i = 0; i < before->ntables; i++) {
@@ -153,7 +153,8 @@ static int report_deletions(sqlite3 *db, const Schema *before,
         if (a->is_virtual || b->is_virtual)
             continue;
         CopyColumn *copied;
-        if (!copy_columns(a, b, &copied) && count_rows(db, a->name, NULL)) {
+        if (!copy_columns(a, b, fills, &copied) &&
+            count_rows(db, a->name, NULL)) {
             printf("deleted: all rows of %s, which keeps no column\n", a->name);
             lost++;
         }
@@ -280,7 +281,8 @@ static int report_changes(sqlite3 *source, sqlite3 *copy, const Schema *before,
         for (int j = 0; key.count && j < b->ncolumns; j++) {
             const Column *to = &b->columns[j];
             const Column *from = table_column(a, to->name);
-            if (from && !to->generated && converts_values(a, from, b, to))
+            if (from && !to->generated && converts_values(a, from, b, to) &&
+                !fill_for(&plan->fills, b->name, to->name))
                 altered += report_column(source, copy, a, b, from, to, &key);
         }
         free(key.names);
@@ -439,10 +441,10 @@ static void print_refusals(const char *table, long long total,
 /* Put the rows of a, as they would be copied, into b of an empty database made
  * from the new schema. Returns how many it refuses, or -1. */
 static long long try_rows(sqlite3 *source, sqlite3 *target, const Table *a,
-                          const Table *b)
+                          const Table *b, const Fills *fills)
 {
     CopyColumn *columns;
-    int count = copy_columns(a, b, &columns);
+    int count = copy_columns(a, b, fills, &columns);
     if (!count) {
         free(columns);
         return 0;
@@ -456,7 +458,7 @@ static long long try_rows(sqlite3 *source, sqlite3 *target, const Table *a,
     str_add(&insert, "(");
     for (int i = 0; i < count; i++) {
         str_add(&select, i ? ", " : "");
-        add_key_name(&select, columns[i].from ? columns[i].source : NULL);
+        add_source(&select, &columns[i]);
         str_add(&insert, i ? ", " : "");
         add_key_name(&insert, columns[i].into ? columns[i].name : NULL);
     }
@@ -563,7 +565,7 @@ static long long find_refused_rows(sqlite3 *source, const Schema *before,
         if (!a || a->is_virtual || b->is_virtual ||
             !is_rewritten(a, b, plan->changes[i]))
             continue;
-        long long refused = try_rows(source, target, a, b);
+        long long refused = try_rows(source, target, a, b, &plan->fills);
         result = refused < 0 ? -1 : result + refused;
     }
     sqlite3_close(target);
@@ -584,18 +586,29 @@ static sqlite3 *renamed_copy(sqlite3 *database, const Plan *plan)
     return NULL;
 }
 
-int rehearse(sqlite3 *database, const Schema *after, const Renames *renames,
-             const Plan *plan, Rehearsal *result)
+static void report_filled(sqlite3 *source, const Plan *plan)
+{
+    for (int i = 0; i < plan->fills.count; i++) {
+        const Fill *x = &plan->fills.list[i];
+        long long n = count_rows(source, x->table, NULL);
+        printf("set: %s.%s in %lld row%s\n", x->table, x->column, n,
+               plural_s(n));
+    }
+}
+
+int rehearse(sqlite3 *database, const Schema *after, const Plan *plan,
+             Rehearsal *result)
 {
     *result = (Rehearsal){0};
     const Schema *before = plan->old;
     sqlite3 *source = database, *renamed = NULL;
-    if (renames->count) {
+    if (plan->renames.count) {
         source = renamed = renamed_copy(database, plan);
         if (!source)
             return -1;
     }
-    result->loses = report_deletions(source, before, after);
+    result->loses = report_deletions(source, before, after, &plan->fills);
+    report_filled(source, plan);
     for (int i = 0; i < plan->nhints; i++)
         printf("hint: %s\n", plan->hints[i]);
     if (plan->unchecked)
@@ -631,10 +644,10 @@ int rehearse(sqlite3 *database, const Schema *after, const Renames *renames,
 /* ---- the command ---- */
 
 int cmd_check(sqlite3 *database, const Schema *before, const Schema *after,
-              const Renames *renames)
+              const Instructions *told)
 {
     Plan plan;
-    if (plan_make(before, after, renames, &plan) != 0)
+    if (plan_make(before, after, told, &plan) != 0)
         return 2;
 
     int code = 2;
@@ -642,7 +655,7 @@ int cmd_check(sqlite3 *database, const Schema *before, const Schema *after,
     if (plan.nothing) {
         puts("nothing to change");
         code = 0;
-    } else if (rehearse(database, after, renames, &plan, &rehearsal) == 0) {
+    } else if (rehearse(database, after, &plan, &rehearsal) == 0) {
         if (rehearsal.fits) {
             puts("every row fits: the migration would succeed");
             if (plan.by_hand)

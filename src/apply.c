@@ -78,8 +78,7 @@ static int back_up(sqlite3 *from, const char *to)
     return result;
 }
 
-int cmd_apply(const char *path, const Schema *after,
-              const char *const *specs, int nspecs,
+int cmd_apply(const char *path, const Schema *after, const Instructions *told,
               const ApplyOptions *options)
 {
     int database = schema_file_is_database(path);
@@ -96,7 +95,7 @@ int cmd_apply(const char *path, const Schema *after,
 
     sqlite3 *reader = NULL;
     Schema before = {0}, now = {0};
-    Renames renames = {0}, none = {0};
+    Instructions nothing = {0};
     Plan plan = {0}, left = {0};
     Rehearsal rehearsal;
     char *backup = NULL;
@@ -106,8 +105,7 @@ int cmd_apply(const char *path, const Schema *after,
      * what is checked is what gets migrated. */
     if (run(writer, path, PLAN_BEGIN) != 0 ||
         schema_read(writer, path, &before) != 0 ||
-        renames_parse(&renames, specs, nspecs, &before, after) != 0 ||
-        plan_make(&before, after, &renames, &plan) != 0)
+        plan_make(&before, after, told, &plan) != 0)
         goto done;
     if (plan.nothing) {
         puts("nothing to change");
@@ -117,7 +115,7 @@ int cmd_apply(const char *path, const Schema *after,
 
     reader = open_database(path, SQLITE_OPEN_READONLY);
     if (!reader ||
-        rehearse(reader, after, &renames, &plan, &rehearsal) != 0)
+        rehearse(reader, after, &plan, &rehearsal) != 0)
         goto done;
     if (!rehearsal.fits || (rehearsal.loses && !options->allow_data_loss)) {
         puts(rehearsal.fits
@@ -152,7 +150,7 @@ int cmd_apply(const char *path, const Schema *after,
 
     /* Look at what is there now. */
     if (schema_read(writer, path, &now) != 0 ||
-        plan_make(&now, after, &none, &left) != 0)
+        plan_make(&now, after, &nothing, &left) != 0)
         goto done;
     code = 1;
     if (plan.by_hand) {
@@ -170,7 +168,6 @@ done:
     sqlite3_close(writer); /* rolls back what was not committed */
     plan_free(&plan);
     plan_free(&left);
-    renames_free(&renames);
     schema_free(&before);
     schema_free(&now);
     free(backup);

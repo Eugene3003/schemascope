@@ -72,25 +72,56 @@ static void warn(const Migration *m, const char *format, ...)
     *added = xstrdup(message);
 }
 
-/* "add --rename old=new", quoted for a shell when it has to be. */
-static void hint(const Migration *m, const char *what, const char *from,
-                 const char *to)
+/* Said twice too, but it is advice. */
+static void add_hint(const Migration *m, const char *format, ...)
 {
-    Str spec = {0};
-    str_addf(&spec, "%s=%s", from, to);
+    char message[512];
+    va_list args;
+    va_start(args, format);
+    vsnprintf(message, sizeof message, format, args);
+    va_end(args);
+    str_addf(&m->plan->sql, "-- HINT: %s\n", message);
+    char **added = PUSH(m->plan->hints, m->plan->nhints);
+    *added = xstrdup(message);
+}
+
+/* "old=new" as a word for a shell, quoted when it has to be. The caller frees
+ * it. */
+static char *shell_word(const char *left, const char *right)
+{
+    Str word = {0};
+    str_addf(&word, "%s=%s", left, right);
     int plain = 1;
-    for (const char *p = spec.data; *p; p++)
+    for (const char *p = word.data; *p; p++)
         plain &= (*p >= 'a' && *p <= 'z') || (*p >= 'A' && *p <= 'Z') ||
                  (*p >= '0' && *p <= '9') || strchr("_.=", *p) != NULL ||
                  (unsigned char)*p >= 0x80;
-    const char *quote = plain ? "" : "\"";
-    Str message = {0};
-    str_addf(&message, "if %s was renamed, add --rename %s%s%s to keep %s",
-             from, quote, spec.data, quote, what);
-    str_addf(&m->plan->sql, "-- HINT: %s\n", message.data);
-    char **added = PUSH(m->plan->hints, m->plan->nhints);
-    *added = str_take(&message);
-    free(spec.data);
+    if (plain)
+        return str_take(&word);
+    Str quoted = {0};
+    str_addf(&quoted, "\"%s\"", word.data);
+    free(word.data);
+    return str_take(&quoted);
+}
+
+static void hint(const Migration *m, const char *what, const char *from,
+                 const char *to)
+{
+    char *word = shell_word(from, to);
+    add_hint(m, "if %s was renamed, add --rename %s to keep %s", from, word,
+             what);
+    free(word);
+}
+
+static void hint_value(const Migration *m, const char *table,
+                       const char *column)
+{
+    Str name = {0};
+    str_addf(&name, "%s.%s", table, column);
+    char *word = shell_word(name.data, "EXPRESSION");
+    add_hint(m, "give %s a value with --set %s", name.data, word);
+    free(word);
+    free(name.data);
 }
 
 /* Could y be column x under another name? */
@@ -114,6 +145,7 @@ static void suggest_column_renames(const Migration *m, const Table *a,
         int like = 0, rivals = 0;
         for (int j = 0; j < b->ncolumns; j++)
             if (!table_column(a, b->columns[j].name) &&
+                !fill_for(&m->plan->fills, b->name, b->columns[j].name) &&
                 same_shape(gone, &b->columns[j])) {
                 came = &b->columns[j];
                 like++;
@@ -230,11 +262,14 @@ static int only_adds_columns(const Table *a, const Table *b)
     return ok;
 }
 
-static Change table_change(const Schema *before, const Table *b)
+static Change table_change(const Schema *before, const Table *b,
+                           const Fills *fills)
 {
     const Table *a = schema_table(before, b->name);
     if (!a)
         return CREATE;
+    if (fills_in(fills, b->name)) /* the rows are copied to set the values */
+        return REBUILD;
 
     Str changes = {0};
     table_definition_changes(a, b, &changes);
@@ -302,7 +337,8 @@ int converts_values(const Table *a, const Column *x, const Table *b,
            strcmp(kind, affinity(x->type, a->strict)) != 0;
 }
 
-int copy_columns(const Table *a, const Table *b, CopyColumn **list)
+int copy_columns(const Table *a, const Table *b, const Fills *fills,
+                 CopyColumn **list)
 {
     CopyColumn *columns = NULL;
     int count = 0;
@@ -311,7 +347,8 @@ int copy_columns(const Table *a, const Table *b, CopyColumn **list)
     if (!a->without_rowid && !b->without_rowid &&
         !table_column(a, "_rowid_") && !table_column(b, "_rowid_")) {
         const Column *id = table_rowid_column(b);
-        if (!id || !table_column(a, id->name)) {
+        if (!id || (!table_column(a, id->name) &&
+                    !fill_for(fills, b->name, id->name))) {
             CopyColumn *c = PUSH(columns, count);
             c->name = id ? id->name : "_rowid_";
             c->source = "_rowid_";
@@ -321,16 +358,28 @@ int copy_columns(const Table *a, const Table *b, CopyColumn **list)
     for (int i = 0; i < b->ncolumns; i++) {
         const Column *into = &b->columns[i];
         const Column *from = table_column(a, into->name);
-        if (into->generated || !from)
+        const char *expression = fill_for(fills, b->name, into->name);
+        if (into->generated || (!from && !expression))
             continue;
         CopyColumn *c = PUSH(columns, count);
         c->name = into->name;
-        c->source = from->name;
+        c->source = expression ? NULL : from->name;
+        c->expression = expression;
         c->into = into;
-        c->from = from;
+        c->from = expression ? NULL : from;
     }
     *list = columns;
     return count;
+}
+
+void add_source(Str *out, const CopyColumn *column)
+{
+    if (column->expression)
+        str_addf(out, "(%s\n)", column->expression);
+    else if (column->from)
+        sql_add_name(out, column->source);
+    else
+        str_add(out, column->source);
 }
 
 /* ---- the steps ---- */
@@ -383,7 +432,7 @@ static void copy_rows(const Migration *m, const Table *a, const Table *b,
                       const char *temp)
 {
     CopyColumn *columns;
-    int count = copy_columns(a, b, &columns);
+    int count = copy_columns(a, b, &m->plan->fills, &columns);
     if (!count) {
         warn(m, "no column of %s is kept, so all its rows are deleted",
              a->name);
@@ -405,10 +454,7 @@ static void copy_rows(const Migration *m, const Table *a, const Table *b,
     put(m, ")\n    SELECT ");
     for (int i = 0; i < count; i++) {
         put(m, i ? ", " : "");
-        if (columns[i].from)
-            put_name(m, columns[i].source);
-        else
-            put(m, columns[i].source);
+        add_source(&m->plan->sql, &columns[i]);
     }
     put(m, " FROM ");
     put_name(m, a->name);
@@ -449,10 +495,14 @@ static void warn_about_data(const Migration *m, const Table *a, const Table *b)
     for (int i = 0; i < b->ncolumns; i++) {
         const Column *c = &b->columns[i];
         const Column *old = table_column(a, c->name);
+        if (fill_for(&m->plan->fills, b->name, c->name))
+            continue; /* its values are the ones asked for */
         if (!old) {
-            if (c->notnull && !c->dflt && !c->generated && c != id)
+            if (c->notnull && !c->dflt && !c->generated && c != id) {
                 warn(m, "%s.%s is new, NOT NULL and has no default: this "
                         "stops unless %s is empty", b->name, c->name, b->name);
+                hint_value(m, b->name, c->name);
+            }
         } else if (c->generated) {
             if (!old->generated)
                 warn(m, "column %s.%s becomes generated: what it holds now is "
@@ -464,21 +514,32 @@ static void warn_about_data(const Migration *m, const Table *a, const Table *b)
     }
 }
 
-static void rebuild(const Migration *m, const Table *a, const Table *b)
+/* The name a table has while it is being built again. The caller frees it. */
+static char *temporary_name(const Table *b)
 {
-    str_addf(&m->plan->sql, "\n-- %s: build it anew, move the rows, swap\n",
+    Str name = {0};
+    str_addf(&name, TEMP_PREFIX "%s", b->name);
+    return str_take(&name);
+}
+
+static void build_copy(const Migration *m, const Table *a, const Table *b)
+{
+    str_addf(&m->plan->sql, "\n-- %s: build it anew and move the rows\n",
              b->name);
     warn_about_data(m, a, b);
 
-    Str name = {0};
-    str_addf(&name, TEMP_PREFIX "%s", b->name);
-    char *temp = str_take(&name);
-
+    char *temp = temporary_name(b);
     put(m, "CREATE TABLE ");
     put_name(m, temp);
     put_statement(m, sql_body(b->sql));
     copy_rows(m, a, b, temp);
     keep_sequence(m, a, b, temp);
+    free(temp);
+}
+
+static void swap_in(const Migration *m, const Table *a, const Table *b)
+{
+    char *temp = temporary_name(b);
     put_drop(m, "TABLE", a->name);
     put(m, "ALTER TABLE ");
     put_name(m, temp);
@@ -533,18 +594,39 @@ static const Object **objects_in_order(const Object *objects, int count)
     return list;
 }
 
+/* Drop what goes, and change and add what stays and comes. */
 static void change_tables(const Migration *m)
 {
     const Table **tables = tables_in_order(m->after);
-    for (Change step = REBUILD; step <= BY_HAND; step++) {
+    /* A --set expression may look things up in other tables, so all the rows
+     * are moved while every old table is still there. Without one, a table is
+     * swapped as soon as it is filled, which takes less space. */
+    int all_at_once = m->plan->fills.count > 0;
+    if (!all_at_once)
+        drop_tables(m);
+    for (int i = 0; i < m->after->ntables; i++) {
+        const Table *b = tables[i];
+        if (change_of(m, b) != REBUILD)
+            continue;
+        const Table *a = schema_table(m->before, b->name);
+        build_copy(m, a, b);
+        if (!all_at_once)
+            swap_in(m, a, b);
+    }
+    if (all_at_once) {
+        drop_tables(m);
+        for (int i = 0; i < m->after->ntables; i++)
+            if (change_of(m, tables[i]) == REBUILD)
+                swap_in(m, schema_table(m->before, tables[i]->name),
+                        tables[i]);
+    }
+    for (Change step = ADD_COLUMNS; step <= BY_HAND; step++) {
         for (int i = 0; i < m->after->ntables; i++) {
             const Table *b = tables[i];
             if (change_of(m, b) != step)
                 continue;
             const Table *a = schema_table(m->before, b->name);
-            if (step == REBUILD)
-                rebuild(m, a, b);
-            else if (step == ADD_COLUMNS)
+            if (step == ADD_COLUMNS)
                 add_columns(m, a, b);
             else if (step == CREATE)
                 put_statement(m, b->sql);
@@ -655,16 +737,6 @@ static void check_broken_keys(const Migration *m, KeyCheck check)
 
 /* ---- the whole migration ---- */
 
-static int has_control(const char *s)
-{
-    const unsigned char *p = (const unsigned char *)s;
-    for (; p && *p; p++)
-        if ((*p < 0x20 && *p != '\t' && *p != '\n' && *p != '\r') ||
-            *p == 0x7f || (p[0] == 0xc2 && p[1] >= 0x80 && p[1] <= 0x9f))
-            return 1;
-    return 0;
-}
-
 /* A database edited by hand can hold more than the one statement SQLite reads
  * from it. Copied into a script, the rest would run, and the sqlite3 shell
  * takes a line starting with a dot as a command of its own. */
@@ -682,7 +754,7 @@ static int is_one_statement(const char *sql)
 
 static int can_copy(const char *sql)
 {
-    return !sql || (!has_control(sql) && is_one_statement(sql));
+    return !sql || (!sql_has_control(sql) && is_one_statement(sql));
 }
 
 /* Every name is part of some SQL text, so checking the SQL covers them. */
@@ -745,7 +817,7 @@ static int decide(Migration *m, int *tables_change)
             *tables_change = m->recreate_all = 1;
     for (int i = 0; i < b->ntables; i++) {
         const Table *t = &b->tables[i];
-        Change change = table_change(a, t);
+        Change change = table_change(a, t, &m->plan->fills);
         m->plan->changes[i] = change;
         *tables_change |= change != KEEP;
         m->recreate_all |= change == REBUILD;
@@ -758,8 +830,7 @@ static int decide(Migration *m, int *tables_change)
 
 /* Views and triggers go first, because a rename trips over a broken one; they
  * are all made again at the end. */
-static void write_prelude(Plan *plan, const Schema *before,
-                          const Renames *renames)
+static void write_prelude(Plan *plan, const Schema *before)
 {
     Str *out = &plan->prelude;
     for (int i = 0; i < before->ntriggers; i++) {
@@ -772,7 +843,7 @@ static void write_prelude(Plan *plan, const Schema *before,
         sql_add_name(out, before->views[i].name);
         str_add(out, ";\n");
     }
-    renames_sql(renames, out);
+    renames_sql(&plan->renames, out);
 }
 
 static void write_statements(Migration *m)
@@ -790,7 +861,6 @@ static void write_statements(Migration *m)
     count_broken_keys(m, check);
     drop_triggers_and_views(m);
     drop_indexes(m);
-    drop_tables(m);
     change_tables(m);
     create_indexes(m);
     create_views_and_triggers(m);
@@ -798,7 +868,7 @@ static void write_statements(Migration *m)
 }
 
 int plan_make(const Schema *before, const Schema *after,
-              const Renames *renames, Plan *plan)
+              const Instructions *told, Plan *plan)
 {
     *plan = (Plan){0};
     if (!is_safe_to_write(before) || !is_safe_to_write(after)) {
@@ -807,13 +877,23 @@ int plan_make(const Schema *before, const Schema *after,
         return -1;
     }
     plan->old = before;
-    if (renames->count) {
-        if (renames_apply(renames, before, &plan->renamed) != 0)
+    if (renames_parse(&plan->renames, told->renames, told->nrenames, before,
+                      after) != 0)
+        return -1;
+    if (plan->renames.count) {
+        if (renames_apply(&plan->renames, before, &plan->renamed) != 0) {
+            plan_free(plan);
             return -1;
-        write_prelude(plan, before, renames);
+        }
+        write_prelude(plan, before);
         plan->bare = plan->renamed;
         plan->bare.nviews = plan->bare.ntriggers = 0;
         plan->old = &plan->bare;
+    }
+    if (fills_parse(&plan->fills, told->sets, told->nsets, plan->old,
+                    after) != 0) {
+        plan_free(plan);
+        return -1;
     }
     plan->changes = xmalloc((size_t)after->ntables * sizeof *plan->changes);
     Migration m = {plan->old, after, plan, 0};
@@ -835,6 +915,8 @@ void plan_free(Plan *plan)
     free(plan->changes);
     free(plan->sql.data);
     free(plan->prelude.data);
+    renames_free(&plan->renames);
+    fills_free(&plan->fills);
     schema_free(&plan->renamed);
     *plan = (Plan){0};
 }
@@ -868,10 +950,10 @@ static FILE *new_file(const char *path)
 }
 
 int cmd_migrate(const Schema *before, const Schema *after,
-                const Renames *renames, const char *path)
+                const Instructions *told, const char *path)
 {
     Plan plan;
-    if (plan_make(before, after, renames, &plan) != 0)
+    if (plan_make(before, after, told, &plan) != 0)
         return 2;
     FILE *out = path ? new_file(path) : stdout;
     if (!out) {

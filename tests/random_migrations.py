@@ -1,5 +1,5 @@
-"""Random schemas with rows, random changes and renames, then `check` and
-`migrate`.
+"""Random schemas with rows, random changes, renames and values to fill in,
+then `check` and `migrate`.
 
     python tests/random_migrations.py ./schemascope [cases] [first seed]
 
@@ -265,6 +265,62 @@ def still_renamed(s, tables, columns):
     return specs
 
 
+LITERALS = {"INTEGER": "7", "INT": "7", "REAL": "1.5", "BLOB": "x'00ff'"}
+
+
+def fill_columns(old, new, tables, columns, rng):
+    """Give some columns of the new schema values with --set. Returns the
+    arguments, and {(table, column): literal} for those given a constant."""
+    args, constants = [], {}
+    was = {new_name: old_name for old_name, new_name in tables.items()}
+    for name, t in new["tables"].items():
+        source = old["tables"].get(was.get(name, name))
+        if not source:
+            continue
+        readable = [columns.get((source["name"], c["name"]), c["name"])
+                    for c in source["cols"] if not c["gen"]]
+        for c in t["cols"]:
+            if c["gen"] or c.get("ident"):
+                continue
+            needed = (c["name"] not in readable and c["notnull"]
+                      and c["default"] is None)
+            if rng.random() >= (0.6 if needed else 0.03):
+                continue
+            kind = c["type"]
+            if t["strict"] and kind not in STRICT_TYPES:
+                kind = "TEXT"
+            if rng.random() < 0.4:
+                cast = kind if kind in ("INTEGER", "REAL", "BLOB") else "TEXT"
+                value = "CAST(coalesce(%s, 0) AS %s)" % (
+                    q(rng.choice(readable)), cast)
+            else:
+                value = LITERALS.get(kind, "'relleno'")
+                constants[(name, c["name"])] = (kind, value)
+            args += ["--set", "%s.%s=%s" % (name, c["name"], value)]
+    return args, constants
+
+
+def stored(kind, literal):
+    """What a column of this type holds after being given the literal."""
+    db = sqlite3.connect(":memory:")
+    db.execute("CREATE TABLE t(v %s)" % kind)
+    db.execute("INSERT INTO t VALUES (%s)" % literal)
+    value = db.execute("SELECT v FROM t").fetchone()[0]
+    db.close()
+    return value
+
+
+def not_filled(after, constants):
+    """A column given a constant that some row does not hold, or None."""
+    for (table, column), (kind, literal) in constants.items():
+        wanted = stored(kind, literal)
+        for row in after[table]["rows"]:
+            if row[column] != wanted:
+                return "%s.%s holds %r, not %r" % (table, column, row[column],
+                                                  wanted)
+    return None
+
+
 def primary_key(t):
     """(column names, autoincrement) for this table as it can be written."""
     names = [c["name"] for c in t["cols"] if not c["gen"]]
@@ -498,8 +554,9 @@ def as_renamed(before, tables, columns):
     return result
 
 
-def lost(before, after):
-    """The reason the data did not survive, or None."""
+def lost(before, after, filled):
+    """The reason the data did not survive, or None. Columns in `filled` were
+    given new values."""
     for name, old in before.items():
         new = after.get(name)
         if new is None:
@@ -512,7 +569,8 @@ def lost(before, after):
             return "%s: %d rows became %d" % (name, len(old["rows"]),
                                               len(new["rows"]))
         same = [c for c in shared
-                if affinity(new["cols"][c]["type"], new["strict"]) in
+                if (name, c) not in filled
+                and affinity(new["cols"][c]["type"], new["strict"]) in
                 ("blob", affinity(old["cols"][c]["type"], old["strict"]))]
         ident = rowid_column(new)
         keep_ids = (not old["without"] and not new["without"]
@@ -557,6 +615,8 @@ class Runner:
         tables, columns = rename(new, rng)
         mutate(new, rng)
         specs = still_renamed(new, tables, columns)
+        sets, constants = fill_columns(old, new, tables, columns, rng)
+        specs += sets
         old_sql, new_sql = render(old), render(new)
         if not (valid(old_sql) and valid(new_sql)):
             return "skipped: the generator made invalid SQL"
@@ -619,7 +679,10 @@ class Runner:
 
         if verdict != 0:
             raise Problem("check said it does not fit, but it did:\n" + report)
-        why = lost(as_renamed(before, tables, columns), describe(path))
+        after = describe(path)
+        filled = {tuple(a.split("=", 1)[0].split(".", 1)) for a in sets[1::2]}
+        why = (lost(as_renamed(before, tables, columns), after, filled)
+               or not_filled(after, constants))
         if why:
             raise Problem(why)
         code, out, err = self.scope(d, "diff", "app.db", "new.sql")
@@ -628,7 +691,9 @@ class Runner:
         _, out, _ = self.scope(d, "migrate", "app.db", "new.sql")
         if out.strip() != "-- nothing to change":
             raise Problem("a second migration is not empty:\n" + out)
-        return "migrated with renames" if specs else "migrated"
+        notes = [n for n, given in (("renames", specs[: len(specs) - len(sets)]),
+                                    ("--set", sets)) if given]
+        return "migrated with " + " and ".join(notes) if notes else "migrated"
 
     def apply(self, d, path, specs, verdict, report, whole):
         """`apply` in place of the script. Returns what happened when it

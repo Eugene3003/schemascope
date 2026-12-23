@@ -27,6 +27,16 @@ size_t sql_statement_length(char *script)
     return (size_t)(p - script);
 }
 
+int sql_has_control(const char *sql)
+{
+    const unsigned char *p = (const unsigned char *)sql;
+    for (; p && *p; p++)
+        if ((*p < 0x20 && *p != '\t' && *p != '\n' && *p != '\r') ||
+            *p == 0x7f || (p[0] == 0xc2 && p[1] >= 0x80 && p[1] <= 0x9f))
+            return 1;
+    return 0;
+}
+
 const char *sql_skip_blank(const char *p)
 {
     for (;;) {
@@ -74,6 +84,15 @@ static const char *token_end(const char *p)
         return p;
     }
     return p + 1;
+}
+
+int sql_parentheses_match(const char *sql)
+{
+    int depth = 0;
+    for (const char *p = sql; depth >= 0 && *(p = sql_skip_blank(p));
+         p = token_end(p))
+        depth += (*p == '(') - (*p == ')');
+    return depth == 0;
 }
 
 static void add_lower(Str *s, const char *p, const char *end)

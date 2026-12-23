@@ -88,6 +88,10 @@ int schema_read(sqlite3 *db, const char *path, Schema *s);
 int schema_load(const char *path, Schema *s);
 void schema_free(Schema *s);
 
+/* Make the tables and indexes of a schema again in a database in memory, and
+ * with `views` its views and triggers too. NULL with *why to be freed. */
+sqlite3 *schema_rebuild(const Schema *s, int views, char **why);
+
 const Table *schema_table(const Schema *s, const char *name);
 const Column *table_column(const Table *t, const char *name);
 int table_pk_columns(const Table *t);

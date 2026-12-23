@@ -10,7 +10,7 @@
 #include <io.h>
 #endif
 
-#define VERSION "0.5.0"
+#define VERSION "0.6.0"
 
 static const char USAGE[] =
     "Usage: schemascope show <schema>        list what is in a database\n"
@@ -26,6 +26,8 @@ static const char USAGE[] =
     "<schema>, <old> and <new> are SQLite database files or SQL scripts.\n"
     "diff, check, migrate and apply take --rename old=new for a renamed table\n"
     "and --rename table.column=new for a renamed column, as often as needed.\n"
+    "check, migrate and apply take --set table.column=expression for the value\n"
+    "a column gets, made from the columns of the old row.\n"
     "apply also takes --allow-data-loss, --backup <file> and --no-backup.\n"
     "Exit code: 0 nothing to report, 1 differences or problems, 2 error.\n";
 
@@ -34,9 +36,8 @@ typedef enum { SHOW, LINT, DIFF, CHECK, MIGRATE, APPLY, UNKNOWN } Command;
 typedef struct {
     Command command;
     const char *files[2];
-    const char *output;   /* migrate -o */
-    const char **renames; /* the values of --rename */
-    int nrenames;
+    const char *output; /* migrate -o */
+    Instructions told;  /* --rename and --set */
     ApplyOptions apply;
 } Arguments;
 
@@ -50,12 +51,14 @@ static Command command_named(const char *name)
     return UNKNOWN;
 }
 
-/* Returns 0, or -1 when the command line makes no sense. `renames` has room
- * for argc entries. */
-static int parse(int argc, char **argv, const char **renames, Arguments *a)
+/* Returns 0, or -1 when the command line makes no sense. `renames` and `sets`
+ * have room for argc entries each. */
+static int parse(int argc, char **argv, const char **renames,
+                 const char **sets, Arguments *a)
 {
-    *a = (Arguments){.command = command_named(argc > 1 ? argv[1] : ""),
-                     .renames = renames};
+    *a = (Arguments){.command = command_named(argc > 1 ? argv[1] : "")};
+    a->told.renames = renames;
+    a->told.sets = sets;
     if (a->command == UNKNOWN)
         return -1;
     int wanted = a->command == SHOW || a->command == LINT ? 1 : 2;
@@ -69,7 +72,10 @@ static int parse(int argc, char **argv, const char **renames, Arguments *a)
         if (a->command == MIGRATE && !a->output && value && !strcmp(arg, "-o"))
             a->output = argv[++i];
         else if (wanted == 2 && value && !strcmp(arg, "--rename"))
-            renames[a->nrenames++] = argv[++i];
+            renames[a->told.nrenames++] = argv[++i];
+        else if (wanted == 2 && a->command != DIFF && value &&
+                 !strcmp(arg, "--set"))
+            sets[a->told.nsets++] = argv[++i];
         else if (applying && !strcmp(arg, "--allow-data-loss"))
             how->allow_data_loss = 1;
         else if (applying && !how->backup && !strcmp(arg, "--no-backup"))
@@ -86,27 +92,25 @@ static int parse(int argc, char **argv, const char **renames, Arguments *a)
 }
 
 static int write_migration(const Schema *before, const Schema *after,
-                           const Renames *renames, const char *output)
+                           const Instructions *told, const char *output)
 {
 #ifdef _WIN32
     if (!output) /* keep line ends as they are inside SQL strings */
         _setmode(_fileno(stdout), _O_BINARY);
 #endif
-    return cmd_migrate(before, after, renames, output);
+    return cmd_migrate(before, after, told, output);
 }
 
 /* Read the schemas the command wants, then run it. */
 static int run(const Arguments *a)
 {
     Schema first = {0}, second = {0};
-    Renames renames = {0};
     int code = 2;
 
     if (a->command == APPLY) {
         /* it reads the database itself, once it has locked it */
         if (schema_load(a->files[1], &second) == 0)
-            code = cmd_apply(a->files[0], &second, a->renames, a->nrenames,
-                             &a->apply);
+            code = cmd_apply(a->files[0], &second, &a->told, &a->apply);
         schema_free(&second);
         return code;
     }
@@ -119,23 +123,20 @@ static int run(const Arguments *a)
         database = NULL;
     }
     if (loaded && a->files[1])
-        loaded = schema_load(a->files[1], &second) == 0 &&
-                 renames_parse(&renames, a->renames, a->nrenames, &first,
-                               &second) == 0;
+        loaded = schema_load(a->files[1], &second) == 0;
 
     if (loaded && a->command == SHOW)
         code = cmd_show(&first);
     else if (loaded && a->command == LINT)
         code = cmd_lint(&first);
     else if (loaded && a->command == DIFF)
-        code = cmd_diff(&first, &second, &renames);
+        code = cmd_diff(&first, &second, &a->told);
     else if (loaded && a->command == CHECK)
-        code = cmd_check(database, &first, &second, &renames);
+        code = cmd_check(database, &first, &second, &a->told);
     else if (loaded && a->command == MIGRATE)
-        code = write_migration(&first, &second, &renames, a->output);
+        code = write_migration(&first, &second, &a->told, a->output);
 
     sqlite3_close(database);
-    renames_free(&renames);
     schema_free(&first);
     schema_free(&second);
     return code;
@@ -191,12 +192,14 @@ int main(int argc, char **argv)
     }
 
     const char **renames = xmalloc((size_t)argc * sizeof *renames);
+    const char **sets = xmalloc((size_t)argc * sizeof *sets);
     Arguments arguments;
     int code = 2;
-    if (parse(argc, argv, renames, &arguments) != 0)
+    if (parse(argc, argv, renames, sets, &arguments) != 0)
         fputs(USAGE, stderr);
     else
         code = run(&arguments);
     free(renames);
+    free(sets);
     return code;
 }
