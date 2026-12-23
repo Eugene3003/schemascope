@@ -6,6 +6,7 @@
  * transaction and stops at the first error, so a migration that cannot finish
  * changes nothing. */
 #include "commands.h"
+#include "migrate.h"
 #include "sql.h"
 #include "util.h"
 
@@ -15,46 +16,47 @@
 
 #define TEMP_PREFIX "schemascope_new_"
 
-/* What a table of the new schema needs, in the order the script does it. */
-typedef enum { KEEP, REBUILD, ADD_COLUMNS, CREATE, BY_HAND } Change;
-
 typedef struct {
     const Schema *before, *after;
-    Change *changes;  /* one for each table of `after` */
+    Plan *plan;
     int recreate_all; /* a table goes away: remake every view and trigger */
-    FILE *out;
 } Migration;
 
 /* ---- writing SQL ---- */
 
-static void put_quoted(FILE *out, const char *text, char quote)
+static void put(const Migration *m, const char *text)
 {
-    fputc(quote, out);
-    for (; *text; text++) {
-        if (*text == quote)
-            fputc(quote, out);
-        fputc(*text, out);
-    }
-    fputc(quote, out);
+    str_add(&m->plan->sql, text);
 }
 
-static void put_name(FILE *out, const char *name)
+static void put_name(const Migration *m, const char *name)
 {
-    put_quoted(out, name, '"');
+    sql_add_name(&m->plan->sql, name);
+}
+
+/* A name as an SQL string. */
+static void put_string(const Migration *m, const char *text)
+{
+    put(m, "'");
+    for (; *text; text++)
+        str_addn(&m->plan->sql, *text == '\'' ? "''" : text,
+                 *text == '\'' ? 2 : 1);
+    put(m, "'");
 }
 
 static void put_drop(const Migration *m, const char *kind, const char *name)
 {
-    fprintf(m->out, "DROP %s ", kind);
-    put_name(m->out, name);
-    fputs(";\n", m->out);
+    str_addf(&m->plan->sql, "DROP %s ", kind);
+    put_name(m, name);
+    put(m, ";\n");
 }
 
 /* A statement taken from a database. A trailing -- comment in it must not
  * swallow the semicolon. */
-static void put_statement(FILE *out, const char *sql)
+static void put_statement(const Migration *m, const char *sql)
 {
-    fprintf(out, strstr(sql, "--") ? "%s\n;\n" : "%s;\n", sql);
+    put(m, sql);
+    put(m, strstr(sql, "--") ? "\n;\n" : ";\n");
 }
 
 /* Said twice: in the script, and to whoever runs this command. */
@@ -65,8 +67,95 @@ static void warn(const Migration *m, const char *format, ...)
     va_start(args, format);
     vsnprintf(message, sizeof message, format, args);
     va_end(args);
-    fprintf(m->out, "-- WARNING: %s\n", message);
-    fprintf(stderr, "schemascope: warning: %s\n", message);
+    str_addf(&m->plan->sql, "-- WARNING: %s\n", message);
+    char **added = PUSH(m->plan->warnings, m->plan->nwarnings);
+    *added = xstrdup(message);
+}
+
+/* "add --rename old=new", quoted for a shell when it has to be. */
+static void hint(const Migration *m, const char *what, const char *from,
+                 const char *to)
+{
+    Str spec = {0};
+    str_addf(&spec, "%s=%s", from, to);
+    int plain = 1;
+    for (const char *p = spec.data; *p; p++)
+        plain &= (*p >= 'a' && *p <= 'z') || (*p >= 'A' && *p <= 'Z') ||
+                 (*p >= '0' && *p <= '9') || strchr("_.=", *p) != NULL ||
+                 (unsigned char)*p >= 0x80;
+    const char *quote = plain ? "" : "\"";
+    Str message = {0};
+    str_addf(&message, "if %s was renamed, add --rename %s%s%s to keep %s",
+             from, quote, spec.data, quote, what);
+    str_addf(&m->plan->sql, "-- HINT: %s\n", message.data);
+    char **added = PUSH(m->plan->hints, m->plan->nhints);
+    *added = str_take(&message);
+    free(spec.data);
+}
+
+/* Could y be column x under another name? */
+static int same_shape(const Column *x, const Column *y)
+{
+    if (x->generated || y->generated || x->notnull != y->notnull ||
+        x->pk != y->pk || sqlite3_stricmp(x->type, y->type) != 0)
+        return 0;
+    return x->dflt && y->dflt ? !strcmp(x->dflt, y->dflt) : x->dflt == y->dflt;
+}
+
+/* A column that went and one that came, alike and alone in being alike. */
+static void suggest_column_renames(const Migration *m, const Table *a,
+                                   const Table *b)
+{
+    for (int i = 0; i < a->ncolumns; i++) {
+        const Column *gone = &a->columns[i];
+        if (table_column(b, gone->name))
+            continue;
+        const Column *came = NULL;
+        int like = 0, rivals = 0;
+        for (int j = 0; j < b->ncolumns; j++)
+            if (!table_column(a, b->columns[j].name) &&
+                same_shape(gone, &b->columns[j])) {
+                came = &b->columns[j];
+                like++;
+            }
+        if (like != 1)
+            continue;
+        for (int j = 0; j < a->ncolumns; j++)
+            rivals += !table_column(b, a->columns[j].name) &&
+                      same_shape(&a->columns[j], came);
+        if (rivals != 1)
+            continue;
+        Str from = {0};
+        str_addf(&from, "%s.%s", b->name, gone->name);
+        hint(m, "its data", from.data, came->name);
+        free(from.data);
+    }
+}
+
+static int same_columns(const Table *a, const Table *b)
+{
+    if (a->ncolumns != b->ncolumns || a->is_virtual != b->is_virtual)
+        return 0;
+    for (int i = 0; i < a->ncolumns; i++)
+        if (sqlite3_stricmp(a->columns[i].name, b->columns[i].name) != 0 ||
+            sqlite3_stricmp(a->columns[i].type, b->columns[i].type) != 0)
+            return 0;
+    return 1;
+}
+
+static void suggest_table_rename(const Migration *m, const Table *gone)
+{
+    const Table *came = NULL;
+    int like = 0;
+    for (int i = 0; i < m->after->ntables; i++) {
+        const Table *b = &m->after->tables[i];
+        if (!schema_table(m->before, b->name) && same_columns(gone, b)) {
+            came = b;
+            like++;
+        }
+    }
+    if (like == 1)
+        hint(m, "its rows", gone->name, came->name);
 }
 
 /* ---- deciding ---- */
@@ -160,7 +249,7 @@ static Change table_change(const Schema *before, const Table *b)
 
 static Change change_of(const Migration *m, const Table *b)
 {
-    return m->changes[b - m->after->tables];
+    return m->plan->changes[b - m->after->tables];
 }
 
 static const Object *find_object(const Object *list, int count,
@@ -205,7 +294,46 @@ static const char *affinity(const char *type, int strict)
     return result;
 }
 
-/* ---- the steps of the script ---- */
+int converts_values(const Table *a, const Column *x, const Table *b,
+                    const Column *y)
+{
+    const char *kind = affinity(y->type, b->strict);
+    return strcmp(kind, "blob") != 0 &&
+           strcmp(kind, affinity(x->type, a->strict)) != 0;
+}
+
+int copy_columns(const Table *a, const Table *b, CopyColumn **list)
+{
+    CopyColumn *columns = NULL;
+    int count = 0;
+
+    /* Keep row ids: other tables and search indexes may point at them. */
+    if (!a->without_rowid && !b->without_rowid &&
+        !table_column(a, "_rowid_") && !table_column(b, "_rowid_")) {
+        const Column *id = table_rowid_column(b);
+        if (!id || !table_column(a, id->name)) {
+            CopyColumn *c = PUSH(columns, count);
+            c->name = id ? id->name : "_rowid_";
+            c->source = "_rowid_";
+            c->into = id;
+        }
+    }
+    for (int i = 0; i < b->ncolumns; i++) {
+        const Column *into = &b->columns[i];
+        const Column *from = table_column(a, into->name);
+        if (into->generated || !from)
+            continue;
+        CopyColumn *c = PUSH(columns, count);
+        c->name = into->name;
+        c->source = from->name;
+        c->into = into;
+        c->from = from;
+    }
+    *list = columns;
+    return count;
+}
+
+/* ---- the steps ---- */
 
 static void drop_triggers_and_views(const Migration *m)
 {
@@ -245,61 +373,47 @@ static void drop_tables(const Migration *m)
         if (schema_table(m->after, name))
             continue;
         warn(m, "table %s and all its rows are deleted", name);
+        suggest_table_rename(m, &m->before->tables[i]);
         put_drop(m, "TABLE", name);
     }
-}
-
-static void add_to_list(Str *list, const char *name, int quoted)
-{
-    if (list->len)
-        str_add(list, ", ");
-    if (!quoted) {
-        str_add(list, name);
-        return;
-    }
-    str_add(list, "\"");
-    for (; *name; name++)
-        str_addn(list, *name == '"' ? "\"\"" : name, *name == '"' ? 2 : 1);
-    str_add(list, "\"");
 }
 
 /* INSERT INTO temp(...) SELECT ... FROM old, for everything both have. */
 static void copy_rows(const Migration *m, const Table *a, const Table *b,
                       const char *temp)
 {
-    Str into = {0}, from = {0};
-
-    /* Keep row ids: other tables and search indexes may point at them. */
-    if (!a->without_rowid && !b->without_rowid &&
-        !table_column(a, "_rowid_") && !table_column(b, "_rowid_")) {
-        const Column *id = table_rowid_column(b);
-        if (!id || !table_column(a, id->name)) {
-            add_to_list(&into, id ? id->name : "_rowid_", id != NULL);
-            add_to_list(&from, "_rowid_", 0);
-        }
-    }
-    for (int i = 0; i < b->ncolumns; i++) {
-        const Column *c = &b->columns[i];
-        if (!c->generated && table_column(a, c->name)) {
-            add_to_list(&into, c->name, 1);
-            add_to_list(&from, c->name, 1);
-        }
-    }
-
-    if (into.len) {
-        /* OR ABORT: a table may say ON CONFLICT IGNORE or REPLACE, which
-         * would drop rows here without a word. */
-        fputs("INSERT OR ABORT INTO ", m->out);
-        put_name(m->out, temp);
-        fprintf(m->out, "(%s)\n    SELECT %s FROM ", into.data, from.data);
-        put_name(m->out, a->name);
-        fputs(";\n", m->out);
-    } else {
+    CopyColumn *columns;
+    int count = copy_columns(a, b, &columns);
+    if (!count) {
         warn(m, "no column of %s is kept, so all its rows are deleted",
              a->name);
+        return;
     }
-    free(into.data);
-    free(from.data);
+
+    /* OR ABORT: a table may say ON CONFLICT IGNORE or REPLACE, which would
+     * drop rows here without a word. */
+    put(m, "INSERT OR ABORT INTO ");
+    put_name(m, temp);
+    put(m, "(");
+    for (int i = 0; i < count; i++) {
+        put(m, i ? ", " : "");
+        if (columns[i].into)
+            put_name(m, columns[i].name);
+        else
+            put(m, columns[i].name);
+    }
+    put(m, ")\n    SELECT ");
+    for (int i = 0; i < count; i++) {
+        put(m, i ? ", " : "");
+        if (columns[i].from)
+            put_name(m, columns[i].source);
+        else
+            put(m, columns[i].source);
+    }
+    put(m, " FROM ");
+    put_name(m, a->name);
+    put(m, ";\n");
+    free(columns);
 }
 
 /* AUTOINCREMENT promises never to reuse an id: carry the highest one over. */
@@ -309,17 +423,17 @@ static void keep_sequence(const Migration *m, const Table *a, const Table *b,
     if (!sql_mentions(a->sql, "autoincrement") ||
         !sql_mentions(b->sql, "autoincrement"))
         return;
-    fputs("INSERT INTO sqlite_sequence(name, seq) SELECT ", m->out);
-    put_quoted(m->out, temp, '\'');
-    fputs(", 0\n    WHERE NOT EXISTS (SELECT 1 FROM sqlite_sequence WHERE "
-          "name = ", m->out);
-    put_quoted(m->out, temp, '\'');
-    fputs(");\nUPDATE sqlite_sequence SET seq = max(seq, coalesce(\n"
-          "    (SELECT seq FROM sqlite_sequence WHERE name = ", m->out);
-    put_quoted(m->out, a->name, '\'');
-    fputs("), 0))\n    WHERE name = ", m->out);
-    put_quoted(m->out, temp, '\'');
-    fputs(";\n", m->out);
+    put(m, "INSERT INTO sqlite_sequence(name, seq) SELECT ");
+    put_string(m, temp);
+    put(m, ", 0\n    WHERE NOT EXISTS (SELECT 1 FROM sqlite_sequence WHERE "
+           "name = ");
+    put_string(m, temp);
+    put(m, ");\nUPDATE sqlite_sequence SET seq = max(seq, coalesce(\n"
+           "    (SELECT seq FROM sqlite_sequence WHERE name = ");
+    put_string(m, a->name);
+    put(m, "), 0))\n    WHERE name = ");
+    put_string(m, temp);
+    put(m, ";\n");
 }
 
 /* What the copy loses or alters, said before it happens. */
@@ -329,6 +443,7 @@ static void warn_about_data(const Migration *m, const Table *a, const Table *b)
         if (!table_column(b, a->columns[i].name))
             warn(m, "column %s.%s and its data are deleted", a->name,
                  a->columns[i].name);
+    suggest_column_renames(m, a, b);
 
     const Column *id = table_rowid_column(b);
     for (int i = 0; i < b->ncolumns; i++) {
@@ -342,37 +457,34 @@ static void warn_about_data(const Migration *m, const Table *a, const Table *b)
             if (!old->generated)
                 warn(m, "column %s.%s becomes generated: what it holds now is "
                         "replaced", b->name, c->name);
-        } else {
-            const char *kind = affinity(c->type, b->strict);
-            if (strcmp(kind, "blob") != 0 &&
-                strcmp(kind, affinity(old->type, a->strict)) != 0)
-                warn(m, "the type of %s.%s changes to %s: SQLite may convert "
-                        "what it holds, such as '007' to 7", b->name, c->name,
-                     c->type);
+        } else if (converts_values(a, old, b, c)) {
+            warn(m, "the type of %s.%s changes to %s: SQLite may convert what "
+                    "it holds, such as '007' to 7", b->name, c->name, c->type);
         }
     }
 }
 
 static void rebuild(const Migration *m, const Table *a, const Table *b)
 {
-    fprintf(m->out, "\n-- %s: build it anew, move the rows, swap\n", b->name);
+    str_addf(&m->plan->sql, "\n-- %s: build it anew, move the rows, swap\n",
+             b->name);
     warn_about_data(m, a, b);
 
     Str name = {0};
     str_addf(&name, TEMP_PREFIX "%s", b->name);
     char *temp = str_take(&name);
 
-    fputs("CREATE TABLE ", m->out);
-    put_name(m->out, temp);
-    put_statement(m->out, sql_body(b->sql));
+    put(m, "CREATE TABLE ");
+    put_name(m, temp);
+    put_statement(m, sql_body(b->sql));
     copy_rows(m, a, b, temp);
     keep_sequence(m, a, b, temp);
     put_drop(m, "TABLE", a->name);
-    fputs("ALTER TABLE ", m->out);
-    put_name(m->out, temp);
-    fputs(" RENAME TO ", m->out);
-    put_name(m->out, b->name);
-    fputs(";\n", m->out);
+    put(m, "ALTER TABLE ");
+    put_name(m, temp);
+    put(m, " RENAME TO ");
+    put_name(m, b->name);
+    put(m, ";\n");
     free(temp);
 }
 
@@ -381,9 +493,9 @@ static void add_columns(const Migration *m, const Table *a, const Table *b)
     Item *old, *new;
     int nold = sql_items(a->sql, &old), nnew = sql_items(b->sql, &new);
     for (int i = column_count(old, nold); i < column_count(new, nnew); i++) {
-        fputs("ALTER TABLE ", m->out);
-        put_name(m->out, a->name);
-        fprintf(m->out, " ADD COLUMN %s;\n", new[i].sql);
+        put(m, "ALTER TABLE ");
+        put_name(m, a->name);
+        str_addf(&m->plan->sql, " ADD COLUMN %s;\n", new[i].sql);
     }
     sql_free_items(old, nold);
     sql_free_items(new, nnew);
@@ -435,7 +547,7 @@ static void change_tables(const Migration *m)
             else if (step == ADD_COLUMNS)
                 add_columns(m, a, b);
             else if (step == CREATE)
-                put_statement(m->out, b->sql);
+                put_statement(m, b->sql);
             else
                 warn(m, "virtual table %s changed and is NOT migrated",
                      b->name);
@@ -458,7 +570,7 @@ static void create_indexes(const Migration *m)
                 continue;
             const Index *old = a ? table_index(a, new->name) : NULL;
             if (!old || !sql_same(old->sql, new->sql))
-                put_statement(m->out, new->sql);
+                put_statement(m, new->sql);
         }
     }
     free(tables);
@@ -471,7 +583,7 @@ static void create_views_and_triggers(const Migration *m)
     const Object **views = objects_in_order(b->views, b->nviews);
     for (int i = 0; i < b->nviews; i++)
         if (m->recreate_all || !unchanged(a->views, a->nviews, views[i]))
-            put_statement(m->out, views[i]->sql);
+            put_statement(m, views[i]->sql);
     free(views);
 
     const Object **triggers = objects_in_order(b->triggers, b->ntriggers);
@@ -479,7 +591,7 @@ static void create_views_and_triggers(const Migration *m)
         const Object *t = triggers[i];
         if (m->recreate_all || view_is_dropped(m, t->on) ||
             !unchanged(a->triggers, a->ntriggers, t))
-            put_statement(m->out, t->sql);
+            put_statement(m, t->sql);
     }
     free(triggers);
 }
@@ -487,9 +599,14 @@ static void create_views_and_triggers(const Migration *m)
 /* ---- foreign keys ----
  *
  * SQLite does not enforce them unless asked, so many databases already hold
- * rows that break one. The script only has to add none: it counts first. */
+ * rows that break one. The script only has to add none: it counts first, for
+ * each pair of tables. */
 
 typedef enum { NO_CHECK, NONE_BROKEN, NO_MORE_BROKEN } KeyCheck;
+
+#define BROKEN_KEYS                                                \
+    "SELECT \"table\" AS child, parent, count(*) AS broken\n"      \
+    "    FROM pragma_foreign_key_check GROUP BY 1, 2"
 
 static KeyCheck choose_key_check(const Migration *m)
 {
@@ -510,25 +627,29 @@ static KeyCheck choose_key_check(const Migration *m)
 static void count_broken_keys(const Migration *m, KeyCheck check)
 {
     if (check == NO_MORE_BROKEN)
-        fputs("CREATE TEMP TABLE schemascope_before AS\n"
-              "    SELECT count(*) AS broken FROM pragma_foreign_key_check;\n",
-              m->out);
+        put(m, "CREATE TEMP TABLE schemascope_before AS\n    " BROKEN_KEYS
+               ";\n");
 }
 
 static void check_broken_keys(const Migration *m, KeyCheck check)
 {
     if (check == NO_CHECK)
         return;
-    fputs("\n-- Stop here if this broke a foreign key.\n"
-          "CREATE TEMP TABLE schemascope_check(\n"
-          "    broken_foreign_keys INTEGER CHECK (broken_foreign_keys <= 0));\n"
-          "INSERT INTO schemascope_check SELECT count(*)", m->out);
+    put(m, "\n-- Stop here if this broke a foreign key.\n"
+           "CREATE TEMP TABLE schemascope_check(\n"
+           "    broken_foreign_keys INTEGER CHECK (broken_foreign_keys <= 0));\n"
+           "INSERT INTO schemascope_check SELECT count(*)");
+    if (check == NONE_BROKEN)
+        put(m, " FROM pragma_foreign_key_check;\n");
+    else
+        put(m, " FROM (\n    " BROKEN_KEYS ") AS later\n"
+               "    WHERE later.broken > coalesce((SELECT earlier.broken\n"
+               "        FROM schemascope_before AS earlier\n"
+               "        WHERE earlier.child = later.child\n"
+               "        AND earlier.parent = later.parent), 0);\n");
+    put(m, "DROP TABLE schemascope_check;\n");
     if (check == NO_MORE_BROKEN)
-        fputs(" - (SELECT broken FROM schemascope_before)", m->out);
-    fputs("\n    FROM pragma_foreign_key_check;\n"
-          "DROP TABLE schemascope_check;\n", m->out);
-    if (check == NO_MORE_BROKEN)
-        fputs("DROP TABLE schemascope_before;\n", m->out);
+        put(m, "DROP TABLE schemascope_before;\n");
 }
 
 /* ---- the whole migration ---- */
@@ -552,16 +673,8 @@ static int is_one_statement(const char *sql)
     str_add(&text, sql);
     str_add(&text, "\n;");
 
-    int ok = 1;
-    for (char *p = text.data; ok && p[1]; p++) {
-        if (*p != ';')
-            continue;
-        char next = p[1];
-        p[1] = '\0';
-        ok = !sqlite3_complete(text.data); /* no statement ends early */
-        p[1] = next;
-    }
-    ok = ok && sqlite3_complete(text.data); /* nothing is left open */
+    size_t length = sql_statement_length(text.data);
+    int ok = length == text.len && sqlite3_complete(text.data);
     free(text.data);
     return ok;
 }
@@ -574,6 +687,8 @@ static int can_copy(const char *sql)
 /* Every name is part of some SQL text, so checking the SQL covers them. */
 static int is_safe_to_write(const Schema *s)
 {
+    if (s->control_names)
+        return 0;
     for (int i = 0; i < s->ntables; i++) {
         if (!can_copy(s->tables[i].sql))
             return 0;
@@ -615,7 +730,7 @@ static int any_index_changed(const Table *a, const Table *b)
 }
 
 /* Fill in what each table needs. Returns whether anything differs at all. */
-static int plan(Migration *m, int *tables_change)
+static int decide(Migration *m, int *tables_change)
 {
     const Schema *a = m->before, *b = m->after;
     int other_changes =
@@ -629,33 +744,49 @@ static int plan(Migration *m, int *tables_change)
             *tables_change = m->recreate_all = 1;
     for (int i = 0; i < b->ntables; i++) {
         const Table *t = &b->tables[i];
-        m->changes[i] = table_change(a, t);
-        *tables_change |= m->changes[i] != KEEP;
-        m->recreate_all |= m->changes[i] == REBUILD;
-        if (m->changes[i] != CREATE)
+        Change change = table_change(a, t);
+        m->plan->changes[i] = change;
+        *tables_change |= change != KEEP;
+        m->recreate_all |= change == REBUILD;
+        m->plan->by_hand |= change == BY_HAND;
+        if (change != CREATE)
             other_changes |= any_index_changed(schema_table(a, t->name), t);
     }
     return *tables_change || other_changes;
 }
 
-static void write_script(Migration *m)
+/* Views and triggers go first, because a rename trips over a broken one; they
+ * are all made again at the end. */
+static void write_prelude(Plan *plan, const Schema *before,
+                          const Renames *renames)
+{
+    Str *out = &plan->prelude;
+    for (int i = 0; i < before->ntriggers; i++) {
+        str_add(out, "DROP TRIGGER ");
+        sql_add_name(out, before->triggers[i].name);
+        str_add(out, ";\n");
+    }
+    for (int i = 0; i < before->nviews; i++) {
+        str_add(out, "DROP VIEW ");
+        sql_add_name(out, before->views[i].name);
+        str_add(out, ";\n");
+    }
+    renames_sql(renames, out);
+}
+
+static void write_statements(Migration *m)
 {
     int tables_change;
-    if (!plan(m, &tables_change)) {
-        fputs("-- nothing to change\n", m->out);
+    int differ = decide(m, &tables_change);
+    if (!differ && !m->plan->prelude.len) {
+        m->plan->nothing = 1;
+        put(m, "-- nothing to change\n");
         return;
     }
-    /* The first line matters: PowerShell and some editors put a byte order mark
-     * in front of a file, which would hide a ".bail on" that came first, and
-     * the shell would then carry on after a failed copy and drop the rows. */
-    fputs("; -- keep this line: it takes in a byte order mark, if one is added\n"
-          "-- Written by schemascope. Back up the database, read this, then run\n"
-          "--     sqlite3 -bail your.db \".read this_file.sql\"\n"
-          "-- It stops at the first error and then changes nothing. Do not paste "
-          "it at\n-- an sqlite3 prompt: there SQLite carries on after an error.\n"
-          ".bail on\n"
-          "PRAGMA foreign_keys=OFF;\n"
-          "BEGIN IMMEDIATE;\n", m->out);
+    put(m, "PRAGMA foreign_keys=OFF;\n"
+           "BEGIN IMMEDIATE;\n");
+    if (m->plan->prelude.len)
+        put(m, m->plan->prelude.data);
     KeyCheck check = tables_change ? choose_key_check(m) : NO_CHECK;
     count_broken_keys(m, check);
     drop_triggers_and_views(m);
@@ -665,8 +796,63 @@ static void write_script(Migration *m)
     create_indexes(m);
     create_views_and_triggers(m);
     check_broken_keys(m, check);
-    fputs("COMMIT;\nPRAGMA foreign_keys=ON;\n", m->out);
+    put(m, "COMMIT;\nPRAGMA foreign_keys=ON;\n");
 }
+
+int plan_make(const Schema *before, const Schema *after,
+              const Renames *renames, Plan *plan)
+{
+    *plan = (Plan){0};
+    if (!is_safe_to_write(before) || !is_safe_to_write(after)) {
+        fputs("schemascope: a definition holds control characters or more than "
+              "one statement, so no SQL was written\n", stderr);
+        return -1;
+    }
+    plan->old = before;
+    if (renames->count) {
+        if (renames_apply(renames, before, &plan->renamed) != 0)
+            return -1;
+        write_prelude(plan, before, renames);
+        plan->bare = plan->renamed;
+        plan->bare.nviews = plan->bare.ntriggers = 0;
+        plan->old = &plan->bare;
+    }
+    plan->changes = xmalloc((size_t)after->ntables * sizeof *plan->changes);
+    Migration m = {plan->old, after, plan, 0};
+    write_statements(&m);
+    return 0;
+}
+
+static void free_list(char **list, int count)
+{
+    for (int i = 0; i < count; i++)
+        free(list[i]);
+    free(list);
+}
+
+void plan_free(Plan *plan)
+{
+    free_list(plan->warnings, plan->nwarnings);
+    free_list(plan->hints, plan->nhints);
+    free(plan->changes);
+    free(plan->sql.data);
+    free(plan->prelude.data);
+    schema_free(&plan->renamed);
+    *plan = (Plan){0};
+}
+
+/* ---- the script for the sqlite3 shell ---- */
+
+/* The first line matters: PowerShell and some editors put a byte order mark in
+ * front of a file, which would hide a ".bail on" that came first, and the shell
+ * would then carry on after a failed copy and drop the rows. */
+static const char SHELL_HEADER[] =
+    "; -- keep this line: it takes in a byte order mark, if one is added\n"
+    "-- Written by schemascope. Back up the database, read this, then run\n"
+    "--     sqlite3 -bail your.db \".read this_file.sql\"\n"
+    "-- It stops at the first error and then changes nothing. Do not paste "
+    "it at\n-- an sqlite3 prompt: there SQLite carries on after an error.\n"
+    ".bail on\n";
 
 /* A new file for the script. Never overwrite: it could be a database. */
 static FILE *new_file(const char *path)
@@ -683,26 +869,29 @@ static FILE *new_file(const char *path)
     return f;
 }
 
-int cmd_migrate(const Schema *before, const Schema *after, const char *path)
+int cmd_migrate(const Schema *before, const Schema *after,
+                const Renames *renames, const char *path)
 {
-    if (!is_safe_to_write(before) || !is_safe_to_write(after)) {
-        fputs("schemascope: a definition holds control characters or more than "
-              "one statement, so no SQL was written\n", stderr);
+    Plan plan;
+    if (plan_make(before, after, renames, &plan) != 0)
+        return 2;
+    FILE *out = path ? new_file(path) : stdout;
+    if (!out) {
+        plan_free(&plan);
         return 2;
     }
-    Migration m = {before, after, NULL, 0, path ? new_file(path) : stdout};
-    if (!m.out)
-        return 2;
-    m.changes = xmalloc((size_t)after->ntables * sizeof *m.changes);
-    write_script(&m);
+    for (int i = 0; i < plan.nwarnings; i++)
+        fprintf(stderr, "schemascope: warning: %s\n", plan.warnings[i]);
+    for (int i = 0; i < plan.nhints; i++)
+        fprintf(stderr, "schemascope: hint: %s\n", plan.hints[i]);
+    if (!plan.nothing)
+        fputs(SHELL_HEADER, out);
+    fputs(plan.sql.data, out);
 
-    int by_hand = 0; /* something the script could not do */
-    for (int i = 0; i < after->ntables; i++)
-        by_hand |= m.changes[i] == BY_HAND;
-    free(m.changes);
-
-    int failed = ferror(m.out);
-    failed |= path ? fclose(m.out) != 0 : fflush(m.out) != 0;
+    int by_hand = plan.by_hand;
+    plan_free(&plan);
+    int failed = ferror(out);
+    failed |= path ? fclose(out) != 0 : fflush(out) != 0;
     if (failed) {
         fputs("schemascope: could not write the SQL\n", stderr);
         return 2;

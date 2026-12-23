@@ -1,15 +1,21 @@
 #ifndef SCHEMASCOPE_COMMANDS_H
 #define SCHEMASCOPE_COMMANDS_H
 
+#include "rename.h"
 #include "schema.h"
 #include "util.h"
 
 /* Each prints its result and returns the exit code of the program. */
 int cmd_show(const Schema *s);
-int cmd_diff(const Schema *before, const Schema *after);
+int cmd_diff(const Schema *before, const Schema *after,
+             const Renames *renames);
 int cmd_lint(const Schema *s);
+/* `database` is the open database that `before` was read from. */
+int cmd_check(sqlite3 *database, const Schema *before, const Schema *after,
+              const Renames *renames);
 /* Writes to `path`, or to standard output when it is NULL. */
-int cmd_migrate(const Schema *before, const Schema *after, const char *path);
+int cmd_migrate(const Schema *before, const Schema *after,
+                const Renames *renames, const char *path);
 
 /* Add to `out` what differs between two definitions of a table, indexes
  * aside. Nothing is added when they say the same. */

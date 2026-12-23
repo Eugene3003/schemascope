@@ -2,6 +2,8 @@
 #ifndef SCHEMASCOPE_SCHEMA_H
 #define SCHEMASCOPE_SCHEMA_H
 
+#include <sqlite3.h>
+
 typedef struct {
     char *name;
     char *type; /* declared type, "" if none */
@@ -66,10 +68,19 @@ typedef struct {
     int nviews;
     Object *triggers;
     int ntriggers;
+    int control_names; /* a name holds control characters, shown here as ? */
 } Schema;
 
-/* Read a database file or an SQL script. Returns 0, or -1 after saying why.
- * Tables, views, triggers and indexes come sorted by name. */
+/* Open a database file read-only, or run an SQL script into a database in
+ * memory. NULL after saying why. */
+sqlite3 *schema_open(const char *path);
+
+/* Read the schema of an open database; `path` is only used in messages.
+ * Returns 0, or -1 after saying why. Tables, views, triggers and indexes come
+ * sorted by name. */
+int schema_read(sqlite3 *db, const char *path, Schema *s);
+
+/* Both of the above, then close. */
 int schema_load(const char *path, Schema *s);
 void schema_free(Schema *s);
 

@@ -1,9 +1,9 @@
 #include "schema.h"
+#include "run.h"
 #include "sql.h"
 #include "util.h"
 
 #include <errno.h>
-#include <sqlite3.h>
 
 /* ---- opening ---- */
 
@@ -59,16 +59,6 @@ static char *read_file(const char *path, size_t *size)
     return data;
 }
 
-/* What we open is untrusted: no editing of SQLite's internal tables, no
- * functions run from inside the schema unless SQLite marks them harmless, and
- * no ATTACH or VACUUM INTO, so that a script cannot create or change files. */
-static void harden(sqlite3 *db)
-{
-    sqlite3_db_config(db, SQLITE_DBCONFIG_DEFENSIVE, 1, (int *)NULL);
-    sqlite3_db_config(db, SQLITE_DBCONFIG_TRUSTED_SCHEMA, 0, (int *)NULL);
-    sqlite3_limit(db, SQLITE_LIMIT_ATTACHED, 0);
-}
-
 static int run_statement(sqlite3 *db, const char *path, const char *script,
                          const char *sql)
 {
@@ -107,19 +97,17 @@ static int run_script(sqlite3 *db, const char *path, char *script)
     if (strncmp(start, "\xef\xbb\xbf", 3) == 0) /* UTF-8 byte order mark */
         start += 3;
 
-    for (char *p = start; *p; p++) {
-        if (*p != ';')
-            continue;
-        char next = p[1];
-        p[1] = '\0';
-        int whole = sqlite3_complete(start); /* not inside a string or BEGIN */
-        if (whole && run_statement(db, path, script, start) != 0)
+    for (char *p = start; *p;) {
+        size_t length = sql_statement_length(p); /* the last may lack ';' */
+        char next = p[length];
+        p[length] = '\0';
+        int failed = run_statement(db, path, script, p);
+        p[length] = next;
+        if (failed)
             return -1;
-        p[1] = next;
-        if (whole)
-            start = p + 1;
+        p += length;
     }
-    return run_statement(db, path, script, start); /* the last may lack ';' */
+    return 0;
 }
 
 static sqlite3 *open_database(const char *path)
@@ -130,7 +118,8 @@ static sqlite3 *open_database(const char *path)
         sqlite3_close(db);
         return NULL;
     }
-    harden(db);
+    db_harden(db);
+    sqlite3_busy_timeout(db, BUSY_WAIT_MS);
     return db;
 }
 
@@ -151,7 +140,7 @@ static sqlite3 *open_script(const char *path)
         sqlite3_close(db);
         db = NULL;
     } else {
-        harden(db);
+        db_harden(db);
         if (run_script(db, path, script) != 0) {
             sqlite3_close(db);
             db = NULL;
@@ -185,7 +174,16 @@ static char *clean(sqlite3_stmt *st, int column)
     return xstrclean(value ? value : "");
 }
 
-static int load_columns(sqlite3 *db, const char *name, Table *t)
+/* A copy of a name, noting in *odd that cleaning changed it. */
+static char *clean_name(const char *name, int *odd)
+{
+    char *copy = xstrclean(name);
+    if (copy && strcmp(copy, name) != 0)
+        *odd = 1;
+    return copy;
+}
+
+static int load_columns(sqlite3 *db, const char *name, Table *t, int *odd)
 {
     sqlite3_stmt *st = query(db,
         "SELECT name, type, \"notnull\", dflt_value, pk, hidden"
@@ -199,7 +197,8 @@ static int load_columns(sqlite3 *db, const char *name, Table *t)
         if (hidden == 1) /* a hidden column of a virtual table */
             continue;
         Column *c = PUSH(t->columns, t->ncolumns);
-        c->name = clean(st, 0);
+        const char *column = text(st, 0);
+        c->name = clean_name(column ? column : "", odd);
         c->type = clean(st, 1);
         c->notnull = sqlite3_column_int(st, 2);
         c->dflt = xstrclean(text(st, 3));
@@ -310,14 +309,14 @@ static int load_table(sqlite3 *db, const char *name, const char *sql,
         return 0;
 
     Table *t = PUSH(s->tables, s->ntables);
-    t->name = xstrclean(name);
+    t->name = clean_name(name, &s->control_names);
     t->sql = xstrdup(sql);
     t->is_virtual = is_virtual;
     t->without_rowid = without_rowid;
     t->strict = strict;
     t->order = order;
 
-    if (load_columns(db, name, t) != 0) {
+    if (load_columns(db, name, t, &s->control_names) != 0) {
         if (!is_virtual)
             return -1;
         t->unreadable = 1; /* its module is not part of this SQLite */
@@ -354,8 +353,8 @@ static int load_objects(sqlite3 *db, const char *path, Schema *s,
                         : strcmp(type, "index") == 0
                             ? PUSH(*indexes, *nindexes)
                             : PUSH(s->triggers, s->ntriggers);
-            o->name = xstrclean(name);
-            o->on = view ? NULL : xstrclean(on);
+            o->name = clean_name(name, &s->control_names);
+            o->on = view ? NULL : clean_name(on ? on : "", &s->control_names);
             o->sql = xstrdup(sql);
             o->order = order++;
         }
@@ -417,20 +416,20 @@ static void attach_index_sql(Schema *s, Object *indexes, int count)
     }
 }
 
-int schema_load(const char *path, Schema *s)
+sqlite3 *schema_open(const char *path)
 {
-    *s = (Schema){0};
     int database = is_database(path);
     if (database < 0)
-        return -1;
+        return NULL;
+    return database ? open_database(path) : open_script(path);
+}
 
-    sqlite3 *db = database ? open_database(path) : open_script(path);
-    if (!db)
-        return -1;
+int schema_read(sqlite3 *db, const char *path, Schema *s)
+{
+    *s = (Schema){0};
     Object *indexes = NULL;
     int nindexes = 0;
     int failed = load_objects(db, path, s, &indexes, &nindexes);
-    sqlite3_close(db);
     if (failed) {
         free_objects(indexes, nindexes);
         schema_free(s);
@@ -446,6 +445,17 @@ int schema_load(const char *path, Schema *s)
     attach_index_sql(s, indexes, nindexes);
     free_objects(indexes, nindexes);
     return 0;
+}
+
+int schema_load(const char *path, Schema *s)
+{
+    *s = (Schema){0};
+    sqlite3 *db = schema_open(path);
+    if (!db)
+        return -1;
+    int result = schema_read(db, path, s);
+    sqlite3_close(db);
+    return result;
 }
 
 static void free_table(Table *t)

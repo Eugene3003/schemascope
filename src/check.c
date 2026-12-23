@@ -1,0 +1,628 @@
+/* check: would migrating this database work with the data it holds?
+ *
+ * The statements of the migration are run on a throwaway copy, so the answer is
+ * what really happens. When they stop, the rows are tried one at a time to say
+ * which of them are in the way. The database itself is only read. */
+#include "commands.h"
+#include "migrate.h"
+#include "run.h"
+#include "sql.h"
+#include "util.h"
+
+#define EXAMPLES 5
+
+static const char *plural_s(long long n)
+{
+    return n == 1 ? "" : "s";
+}
+
+/* A statement ready to step, or NULL after saying why. */
+static sqlite3_stmt *prepare(sqlite3 *db, const Str *sql)
+{
+    sqlite3_stmt *st = NULL;
+    if (sqlite3_prepare_v2(db, sql->data, -1, &st, NULL) != SQLITE_OK)
+        fprintf(stderr, "schemascope: %s\n", sqlite3_errmsg(db));
+    return st;
+}
+
+/* count(*), or count(column): -1 if the table cannot be read. */
+static long long count_rows(sqlite3 *db, const char *table, const char *column)
+{
+    Str sql = {0};
+    str_add(&sql, "SELECT count(");
+    if (column)
+        sql_add_name(&sql, column);
+    else
+        str_add(&sql, "*");
+    str_add(&sql, ") FROM ");
+    sql_add_name(&sql, table);
+
+    sqlite3_stmt *st = NULL;
+    long long n = -1;
+    if (sqlite3_prepare_v2(db, sql.data, -1, &st, NULL) == SQLITE_OK &&
+        sqlite3_step(st) == SQLITE_ROW)
+        n = sqlite3_column_int64(st, 0);
+    sqlite3_finalize(st);
+    free(sql.data);
+    return n;
+}
+
+/* ---- naming rows and values ---- */
+
+/* A value the way SQL would write it, cut short if long. */
+static void add_value(Str *out, sqlite3_stmt *st, int column)
+{
+    int type = sqlite3_column_type(st, column);
+    if (type == SQLITE_NULL) {
+        str_add(out, "NULL");
+        return;
+    }
+    if (type == SQLITE_BLOB) {
+        str_addf(out, "<%d bytes>", sqlite3_column_bytes(st, column));
+        return;
+    }
+    const char *text = (const char *)sqlite3_column_text(st, column);
+    if (!text)
+        text = "";
+    if (type != SQLITE_TEXT) {
+        str_add(out, text);
+        return;
+    }
+    size_t length = strlen(text), shown = length;
+    if (shown > 30) {
+        shown = 30;
+        while (shown && (text[shown] & 0xC0) == 0x80) /* not inside a letter */
+            shown--;
+    }
+    Str cut = {0};
+    str_addn(&cut, text, shown);
+    char *raw = str_take(&cut);
+    char *safe = xstrclean(raw);
+    str_addf(out, "'%s%s'", safe, shown < length ? "..." : "");
+    free(safe);
+    free(raw);
+}
+
+/* What tells the rows of a table apart. */
+typedef struct {
+    const char **names; /* NULL stands for the row id */
+    int count;
+} Key;
+
+/* The primary key, or else the row id. */
+static Key row_key(const Table *t)
+{
+    Key key = {0};
+    int parts = table_pk_columns(t);
+    for (int place = 1; place <= parts; place++)
+        for (int i = 0; i < t->ncolumns; i++)
+            if (t->columns[i].pk == place)
+                *PUSH(key.names, key.count) = t->columns[i].name;
+    if (!key.count && !t->without_rowid && !table_column(t, "_rowid_"))
+        *PUSH(key.names, key.count) = NULL;
+    return key;
+}
+
+static void add_key_name(Str *sql, const char *name)
+{
+    if (name)
+        sql_add_name(sql, name);
+    else
+        str_add(sql, "_rowid_");
+}
+
+/* "id 9", or "(author_id 1, title 'Tala')". The key starts at `column`. */
+static void add_row_name(Str *out, const Key *key, sqlite3_stmt *st,
+                         int column)
+{
+    if (!key->count) {
+        str_add(out, "a row");
+        return;
+    }
+    if (key->count > 1)
+        str_add(out, "(");
+    for (int i = 0; i < key->count; i++) {
+        str_addf(out, "%s%s ", i ? ", " : "",
+                 key->names[i] ? key->names[i] : "rowid");
+        add_value(out, st, column + i);
+    }
+    if (key->count > 1)
+        str_add(out, ")");
+}
+
+/* ---- what the new schema throws away ---- */
+
+static void report_deletions(sqlite3 *db, const Schema *before,
+                             const Schema *after)
+{
+    for (int i = 0; i < before->ntables; i++) {
+        const Table *a = &before->tables[i];
+        const Table *b = schema_table(after, a->name);
+        if (!b) {
+            long long n = count_rows(db, a->name, NULL);
+            if (n < 0)
+                printf("deleted: table %s\n", a->name);
+            else
+                printf("deleted: table %s, %lld row%s\n", a->name, n,
+                       plural_s(n));
+            continue;
+        }
+        if (a->is_virtual || b->is_virtual)
+            continue;
+        for (int j = 0; j < a->ncolumns; j++) {
+            const Column *c = &a->columns[j];
+            const Column *d = table_column(b, c->name);
+            if (d && !(d->generated && !c->generated))
+                continue;
+            long long n = count_rows(db, a->name, c->name);
+            printf("%s %s.%s%s, values in %lld row%s\n",
+                   d ? "replaced:" : "deleted: column", a->name, c->name,
+                   d ? " becomes generated" : "", n, plural_s(n));
+        }
+    }
+}
+
+/* ---- values that the new types alter ---- */
+
+/* How to find a row of a again in b, or an empty key when it cannot be. */
+static Key match_key(const Table *a, const Table *b)
+{
+    Key key = {0};
+    const Column *id = table_rowid_column(b);
+    if (id && table_column(a, id->name)) {
+        *PUSH(key.names, key.count) = id->name;
+    } else if (!a->without_rowid && !b->without_rowid &&
+               !table_column(a, "_rowid_") && !table_column(b, "_rowid_")) {
+        *PUSH(key.names, key.count) = NULL;
+    } else {
+        Key old = row_key(a);
+        int usable = old.count > 0;
+        for (int i = 0; i < old.count; i++)
+            usable &= old.names[i] && table_column(b, old.names[i]) != NULL;
+        if (usable)
+            return old;
+        free(old.names);
+    }
+    return key;
+}
+
+static int same_value(sqlite3_stmt *a, int i, sqlite3_stmt *b, int j)
+{
+    int type = sqlite3_column_type(a, i);
+    if (type != sqlite3_column_type(b, j))
+        return 0;
+    if (type == SQLITE_INTEGER)
+        return sqlite3_column_int64(a, i) == sqlite3_column_int64(b, j);
+    if (type == SQLITE_FLOAT)
+        return sqlite3_column_double(a, i) == sqlite3_column_double(b, j);
+    const void *x = sqlite3_column_blob(a, i), *y = sqlite3_column_blob(b, j);
+    int n = sqlite3_column_bytes(a, i);
+    return n == sqlite3_column_bytes(b, j) && (!n || !memcmp(x, y, (size_t)n));
+}
+
+/* Compare one converted column, row by row, before and after. */
+static void report_column(sqlite3 *source, sqlite3 *copy, const Table *a,
+                          const Table *b, const Column *from, const Column *to,
+                          const Key *key)
+{
+    Str old = {0}, new = {0};
+    str_add(&old, "SELECT ");
+    sql_add_name(&old, from->name);
+    for (int i = 0; i < key->count; i++) {
+        str_add(&old, ", ");
+        add_key_name(&old, key->names[i]);
+    }
+    str_add(&old, " FROM ");
+    sql_add_name(&old, a->name);
+
+    str_add(&new, "SELECT ");
+    sql_add_name(&new, to->name);
+    str_add(&new, " FROM ");
+    sql_add_name(&new, b->name);
+    for (int i = 0; i < key->count; i++) {
+        str_add(&new, i ? " AND " : " WHERE ");
+        add_key_name(&new, key->names[i]);
+        str_addf(&new, " IS ?%d", i + 1);
+    }
+
+    sqlite3_stmt *was = prepare(source, &old);
+    sqlite3_stmt *is = was ? prepare(copy, &new) : NULL;
+    long long changed = 0;
+    Str example = {0};
+    while (is && sqlite3_step(was) == SQLITE_ROW) {
+        for (int i = 0; i < key->count; i++)
+            sqlite3_bind_value(is, i + 1, sqlite3_column_value(was, i + 1));
+        if (sqlite3_step(is) == SQLITE_ROW && !same_value(was, 0, is, 0) &&
+            !changed++) {
+            add_row_name(&example, key, was, 1);
+            str_add(&example, ": ");
+            add_value(&example, was, 0);
+            str_add(&example, " -> ");
+            add_value(&example, is, 0);
+        }
+        sqlite3_reset(is);
+    }
+    if (changed)
+        printf("changed: %s.%s becomes %s, altering %lld value%s, such as %s\n",
+               b->name, to->name, to->type, changed, plural_s(changed),
+               example.data);
+    free(example.data);
+    sqlite3_finalize(was);
+    sqlite3_finalize(is);
+    free(old.data);
+    free(new.data);
+}
+
+static void report_changes(sqlite3 *source, sqlite3 *copy,
+                           const Schema *before, const Schema *after,
+                           const Plan *plan)
+{
+    for (int i = 0; i < after->ntables; i++) {
+        const Table *b = &after->tables[i];
+        if (plan->changes[i] != REBUILD)
+            continue;
+        const Table *a = schema_table(before, b->name);
+        Key key = match_key(a, b);
+        for (int j = 0; key.count && j < b->ncolumns; j++) {
+            const Column *to = &b->columns[j];
+            const Column *from = table_column(a, to->name);
+            if (from && !to->generated && converts_values(a, from, b, to))
+                report_column(source, copy, a, b, from, to, &key);
+        }
+        free(key.names);
+    }
+}
+
+/* ---- foreign keys that the migration would break ---- */
+
+typedef struct {
+    char *child, *parent;
+    long long rowid;
+    int has_rowid;
+} Broken;
+
+static int by_broken(const void *x, const void *y)
+{
+    const Broken *a = x, *b = y;
+    int order = strcmp(a->child, b->child);
+    if (!order)
+        order = strcmp(a->parent, b->parent);
+    if (!order)
+        order = (a->rowid > b->rowid) - (a->rowid < b->rowid);
+    return order;
+}
+
+static int broken_keys(sqlite3 *db, Broken **list)
+{
+    sqlite3_stmt *st = NULL;
+    int count = 0;
+    *list = NULL;
+    if (sqlite3_prepare_v2(db,
+                           "SELECT \"table\", rowid, parent FROM "
+                           "pragma_foreign_key_check",
+                           -1, &st, NULL) != SQLITE_OK)
+        return 0;
+    while (sqlite3_step(st) == SQLITE_ROW) {
+        Broken *b = PUSH(*list, count);
+        b->child = xstrclean((const char *)sqlite3_column_text(st, 0));
+        b->has_rowid = sqlite3_column_type(st, 1) != SQLITE_NULL;
+        b->rowid = sqlite3_column_int64(st, 1);
+        b->parent = xstrclean((const char *)sqlite3_column_text(st, 2));
+    }
+    sqlite3_finalize(st);
+    if (count > 1)
+        qsort(*list, (size_t)count, sizeof **list, by_broken);
+    return count;
+}
+
+static void free_broken(Broken *list, int count)
+{
+    for (int i = 0; i < count; i++) {
+        free(list[i].child);
+        free(list[i].parent);
+    }
+    free(list);
+}
+
+static int same_pair(const Broken *a, const Broken *b)
+{
+    return !strcmp(a->child, b->child) && !strcmp(a->parent, b->parent);
+}
+
+/* The rule of the script: a pair of tables may not end up with more. */
+static void report_broken_keys(sqlite3 *source, sqlite3 *copy,
+                               const Schema *before, const Schema *after)
+{
+    Broken *old = NULL, *new = NULL;
+    int nold = schema_has_key_mismatch(before) ? 0 : broken_keys(source, &old);
+    int nnew = broken_keys(copy, &new);
+
+    for (int i = 0, j; i < nnew; i = j) {
+        int had = 0, fresh = 0;
+        for (int k = 0; k < nold; k++)
+            had += same_pair(&old[k], &new[i]);
+        for (j = i; j < nnew && same_pair(&new[i], &new[j]); j++)
+            ;
+        if (j - i <= had)
+            continue;
+
+        const Table *child = schema_table(after, new[i].child);
+        const Column *id = child ? table_rowid_column(child) : NULL;
+        Str rows = {0};
+        for (int k = i; k < j; k++) {
+            if (nold && bsearch(&new[k], old, (size_t)nold, sizeof *old,
+                                by_broken))
+                continue;
+            if (new[k].has_rowid && fresh < EXAMPLES)
+                str_addf(&rows, "%s%s %lld", fresh ? ", " : "",
+                         id ? id->name : "rowid", new[k].rowid);
+            fresh++;
+        }
+        if (fresh < j - i - had) /* rows without ids cannot be told apart */
+            fresh = j - i - had;
+        printf("%s: %d row%s would point at a row of %s that is not there\n",
+               new[i].child, fresh, plural_s(fresh), new[i].parent);
+        if (rows.len)
+            printf("  %s%s\n", rows.data, fresh > EXAMPLES ? ", ..." : "");
+        free(rows.data);
+    }
+    free_broken(old, nold);
+    free_broken(new, nnew);
+}
+
+/* ---- rows that the new tables refuse ---- */
+
+/* Refused rows, grouped by what SQLite says about them. */
+typedef struct {
+    char *message;
+    long long count;
+    Str examples;
+} Refusal;
+
+typedef struct {
+    Refusal *list;
+    int nlist;
+    long long rows;
+} Refusals;
+
+static void refuse(Refusals *r, const char *message, const Key *key,
+                   sqlite3_stmt *row, int column)
+{
+    char *safe = xstrclean(message);
+    int i = 0;
+    while (i < r->nlist && strcmp(r->list[i].message, safe) != 0)
+        i++;
+    if (i == r->nlist) {
+        Refusal *added = PUSH(r->list, r->nlist);
+        added->message = safe;
+    } else {
+        free(safe);
+    }
+    Refusal *group = &r->list[i];
+    if (group->count++ < EXAMPLES) {
+        if (group->count > 1)
+            str_add(&group->examples, ", ");
+        add_row_name(&group->examples, key, row, column);
+    }
+    r->rows++;
+}
+
+static void print_refusals(const char *table, long long total,
+                           const Refusals *r)
+{
+    printf("%s: %lld of %lld row%s %s not fit\n", table, r->rows, total,
+           plural_s(total), r->rows == 1 ? "does" : "do");
+    for (int i = 0; i < r->nlist; i++) {
+        const Refusal *group = &r->list[i];
+        printf("  %s\n    %s", group->message, group->examples.data);
+        if (group->count > EXAMPLES)
+            printf(" and %lld more", group->count - EXAMPLES);
+        puts("");
+    }
+}
+
+/* Put the rows of a, as they would be copied, into b of an empty database made
+ * from the new schema. Returns how many it refuses, or -1. */
+static long long try_rows(sqlite3 *source, sqlite3 *target, const Table *a,
+                          const Table *b)
+{
+    CopyColumn *columns;
+    int count = copy_columns(a, b, &columns);
+    if (!count) {
+        free(columns);
+        return 0;
+    }
+    Key key = row_key(a);
+
+    Str select = {0}, insert = {0};
+    str_add(&select, "SELECT ");
+    str_add(&insert, "INSERT OR ABORT INTO ");
+    sql_add_name(&insert, b->name);
+    str_add(&insert, "(");
+    for (int i = 0; i < count; i++) {
+        str_add(&select, i ? ", " : "");
+        add_key_name(&select, columns[i].from ? columns[i].source : NULL);
+        str_add(&insert, i ? ", " : "");
+        add_key_name(&insert, columns[i].into ? columns[i].name : NULL);
+    }
+    for (int i = 0; i < key.count; i++) {
+        str_add(&select, ", ");
+        add_key_name(&select, key.names[i]);
+    }
+    str_add(&select, " FROM ");
+    sql_add_name(&select, a->name);
+    str_add(&insert, ") VALUES (");
+    for (int i = 0; i < count; i++)
+        str_add(&insert, i ? ", ?" : "?");
+    str_add(&insert, ")");
+
+    sqlite3_stmt *from = prepare(source, &select);
+    sqlite3_stmt *into = from ? prepare(target, &insert) : NULL;
+    long long result = -1;
+    if (into) {
+        Refusals refusals = {0};
+        long long total = 0;
+        int rc;
+        while ((rc = sqlite3_step(from)) == SQLITE_ROW) {
+            total++;
+            for (int i = 0; i < count; i++)
+                sqlite3_bind_value(into, i + 1, sqlite3_column_value(from, i));
+            if (sqlite3_step(into) != SQLITE_DONE)
+                refuse(&refusals, sqlite3_errmsg(target), &key, from, count);
+            sqlite3_reset(into);
+        }
+        if (rc != SQLITE_DONE) {
+            fprintf(stderr, "schemascope: %s\n", sqlite3_errmsg(source));
+        } else {
+            if (refusals.rows)
+                print_refusals(b->name, total, &refusals);
+            result = refusals.rows;
+        }
+        for (int i = 0; i < refusals.nlist; i++) {
+            free(refusals.list[i].message);
+            free(refusals.list[i].examples.data);
+        }
+        free(refusals.list);
+    }
+    sqlite3_finalize(from);
+    sqlite3_finalize(into);
+    free(select.data);
+    free(insert.data);
+    free(key.names);
+    free(columns);
+    return result;
+}
+
+/* Does the migration write the rows of this table again, or add a unique index
+ * over them? Only then can a row be in the way. */
+static int is_rewritten(const Table *a, const Table *b, Change change)
+{
+    if (change == REBUILD || change == ADD_COLUMNS)
+        return 1;
+    for (int i = 0; i < b->nindexes; i++) {
+        const Index *ix = &b->indexes[i];
+        if (ix->origin != 'c' || !ix->unique)
+            continue;
+        const Index *old = table_index(a, ix->name);
+        if (!old || !sql_same(old->sql, ix->sql))
+            return 1;
+    }
+    return 0;
+}
+
+static int make(sqlite3 *db, const char *sql)
+{
+    char *statement = NULL, *error = NULL;
+    if (!sql || db_run(db, sql, &statement, &error) == 0)
+        return 0;
+    fprintf(stderr, "schemascope: %s\n", error);
+    free(statement);
+    free(error);
+    return -1;
+}
+
+/* Returns how many rows are refused, or -1. */
+static long long find_refused_rows(sqlite3 *source, const Schema *before,
+                                   const Schema *after, const Plan *plan)
+{
+    sqlite3 *target = db_temporary();
+    if (!target)
+        return -1;
+    /* The new tables and indexes, without the triggers that would act on each
+     * row. */
+    long long result = 0;
+    for (int i = 0; i < after->ntables && !result; i++) {
+        const Table *t = &after->tables[i];
+        if (t->is_virtual)
+            continue;
+        result = make(target, t->sql);
+        for (int j = 0; j < t->nindexes && !result; j++)
+            result = make(target, t->indexes[j].sql);
+    }
+    if (!result)
+        result = make(target, "BEGIN");
+
+    for (int i = 0; i < after->ntables && result >= 0; i++) {
+        const Table *b = &after->tables[i];
+        const Table *a = schema_table(before, b->name);
+        if (!a || a->is_virtual || b->is_virtual ||
+            !is_rewritten(a, b, plan->changes[i]))
+            continue;
+        long long refused = try_rows(source, target, a, b);
+        result = refused < 0 ? -1 : result + refused;
+    }
+    sqlite3_close(target);
+    return result;
+}
+
+/* ---- the command ---- */
+
+/* The database as it is once renamed: a copy to read, so that old and new
+ * rows go by the same names. NULL after saying why. */
+static sqlite3 *renamed_copy(sqlite3 *database, const Plan *plan)
+{
+    sqlite3 *copy = db_temporary();
+    if (copy && db_copy(copy, database) == 0 &&
+        make(copy, plan->prelude.data) == 0)
+        return copy;
+    sqlite3_close(copy);
+    return NULL;
+}
+
+int cmd_check(sqlite3 *database, const Schema *before, const Schema *after,
+              const Renames *renames)
+{
+    Plan plan;
+    if (plan_make(before, after, renames, &plan) != 0)
+        return 2;
+    if (plan.nothing) {
+        puts("nothing to change");
+        plan_free(&plan);
+        return 0;
+    }
+    sqlite3 *source = database, *renamed = NULL;
+    if (renames->count) {
+        source = renamed = renamed_copy(database, &plan);
+        if (!source) {
+            plan_free(&plan);
+            return 2;
+        }
+        before = plan.old;
+    }
+    report_deletions(source, before, after);
+    for (int i = 0; i < plan.nhints; i++)
+        printf("hint: %s\n", plan.hints[i]);
+
+    int code = 2;
+    sqlite3 *copy = db_temporary();
+    if (copy && db_copy(copy, database) == 0) {
+        char *statement = NULL, *error = NULL;
+        if (db_run(copy, plan.sql.data, &statement, &error) == 0) {
+            report_changes(source, copy, before, after, &plan);
+            puts("every row fits: the migration would succeed");
+            if (plan.by_hand)
+                puts("a changed virtual table is left for you to migrate");
+            code = plan.by_hand;
+        } else {
+            code = 1;
+            if (!strncmp(statement, "INSERT INTO schemascope_check", 29)) {
+                report_broken_keys(source, copy, before, after);
+            } else {
+                long long refused =
+                    find_refused_rows(source, before, after, &plan);
+                if (refused < 0)
+                    code = 2;
+                else if (!refused)
+                    printf("SQLite says: %s\n", error);
+            }
+            if (code == 1)
+                puts("the migration would stop and change nothing");
+        }
+        free(statement);
+        free(error);
+    }
+    sqlite3_close(copy);
+    sqlite3_close(renamed);
+    plan_free(&plan);
+    return code;
+}

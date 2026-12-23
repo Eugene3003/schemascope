@@ -2,6 +2,15 @@
 #ifndef SCHEMASCOPE_SQL_H
 #define SCHEMASCOPE_SQL_H
 
+#include "util.h"
+
+/* Add a name to SQL, in double quotes. */
+void sql_add_name(Str *out, const char *name);
+
+/* The length of the first statement of a script, its semicolon included, or of
+ * the whole text when none ends. Writes to the text and puts it back. */
+size_t sql_statement_length(char *script);
+
 /* In a normalized text the tokens are separated by this. */
 #define SQL_SEPARATOR '\x1f'
 

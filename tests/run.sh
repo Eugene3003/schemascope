@@ -120,15 +120,17 @@ if command -v sqlite3 > /dev/null; then
 
     # ---- migrate: change databases that hold rows, then look at them ----
 
-    # apply <database> <new schema>: write the SQL, run it, compare
+    # apply <database> <new schema> [options]: write the SQL, run it, compare
     apply() {
+        apply_db=$1 apply_new=$2
+        shift 2
         rm -f step.sql
-        run 0 migrate "$1" "$2" -o step.sql
-        sqlite3 "$1" ".read step.sql" > apply.log 2>&1 || {
-            fail "migrating $1 to $2"
+        run 0 migrate "$apply_db" "$apply_new" -o step.sql "$@"
+        sqlite3 "$apply_db" ".read step.sql" > apply.log 2>&1 || {
+            fail "migrating $apply_db to $apply_new"
             cat apply.log
         }
-        run 0 diff "$1" "$2"
+        run 0 diff "$apply_db" "$apply_new"
     }
     # is <database> <query> <expected answer>
     is() {
@@ -332,6 +334,135 @@ SQL
     run 2 migrate escape.sql "$tests/old.sql" -o never.sql
     contains "control characters"
     [ -e never.sql ] && fail "a refused migration left a file behind"
+    printf 'CREATE TABLE "a\tb"(x);\n' > tab.sql
+    run 2 migrate tab.sql "$tests/old.sql"
+    contains "control characters"
+
+    # ---- check: will the data fit? ----
+    sqlite3 c.db < "$tests/old.sql"
+    sqlite3 c.db <<'SQL'
+INSERT INTO users VALUES (7, 'ana@example.com', 'ana'), (9, 'luis@example.com', NULL);
+INSERT INTO posts VALUES (3, 7, 'hola'), (4, 9, 'adios');
+SQL
+    cp c.db checked.db
+    run 0 check c.db "$tests/new.sql"
+    contains "deleted: column users.nickname, values in 1 row"
+    contains "every row fits"
+    run 0 check c.db "$tests/old.sql"
+    contains "nothing to change"
+    cmp -s c.db checked.db || fail "check changed the database"
+
+    # it names the rows that are in the way, all of them at once
+    sqlite3 c.db "INSERT INTO users VALUES (11, NULL, 'x'), (12, 'ana@example.com', 'y'); INSERT INTO posts VALUES (5, 7, '')"
+    cp c.db checked.db
+    run 1 check c.db "$tests/new.sql"
+    contains "users: 2 of 4 rows do not fit"
+    contains "NOT NULL constraint failed: users.email"
+    contains "id 11"
+    contains "UNIQUE constraint failed: users.email"
+    contains "id 12"
+    contains "posts: 1 of 3 rows does not fit"
+    contains "CHECK constraint failed"
+    contains "would stop and change nothing"
+    cmp -s c.db checked.db || fail "check changed the database"
+
+    # a new unique index over a table that stays as it is
+    echo "CREATE TABLE t(a, b);" > u_old.sql
+    echo "CREATE TABLE t(a, b); CREATE UNIQUE INDEX one_a ON t(a) WHERE b;" > u_new.sql
+    sqlite3 u.db < u_old.sql
+    sqlite3 u.db "INSERT INTO t VALUES ('x', 1), ('x', 0), ('x', 1)"
+    run 1 check u.db u_new.sql
+    contains "t: 1 of 3 rows does not fit"
+    contains "rowid 3"
+
+    # values that a new type alters, and rows without a row id
+    cat > v_old.sql <<'SQL'
+CREATE TABLE c(id INTEGER PRIMARY KEY, p INT, code TEXT);
+CREATE TABLE p(id INTEGER PRIMARY KEY);
+CREATE TABLE pairs(a TEXT, b INT, v TEXT, PRIMARY KEY (a, b)) WITHOUT ROWID;
+SQL
+    cat > v_new.sql <<'SQL'
+CREATE TABLE c(id INTEGER PRIMARY KEY, p INT REFERENCES p, code INTEGER);
+CREATE TABLE p(id INTEGER PRIMARY KEY);
+CREATE TABLE pairs(a TEXT, b INT, v INTEGER, PRIMARY KEY (a, b)) WITHOUT ROWID;
+SQL
+    sqlite3 v.db < v_old.sql
+    sqlite3 v.db "INSERT INTO p VALUES (1); INSERT INTO c VALUES (10, 1, '007'), (11, 1, 'abc'), (12, 1, '5'); INSERT INTO pairs VALUES ('x', 1, '1.50')"
+    run 0 check v.db v_new.sql
+    contains "changed: c.code becomes INTEGER, altering 2 values, such as id 10: '007' -> 7"
+    contains "such as (a 'x', b 1): '1.50' -> 1.5"
+    apply v.db v_new.sql
+    is v.db "SELECT group_concat(code, ' ') FROM c" "7 abc 5"
+
+    # keys that the migration would break
+    sqlite3 keys.db < v_old.sql
+    sqlite3 keys.db "INSERT INTO c VALUES (13, 999, '1'), (14, 998, '2')"
+    run 1 check keys.db v_new.sql
+    contains "c: 2 rows would point at a row of p that is not there"
+    contains "id 13, id 14"
+
+    # ---- renames: the data follows the new name ----
+    sqlite3 r.db <<'SQL'
+CREATE TABLE users(id INTEGER PRIMARY KEY, nickname TEXT NOT NULL CHECK (nickname <> ''));
+CREATE TABLE posts(id INTEGER PRIMARY KEY, user_id INT REFERENCES users, title TEXT);
+CREATE INDEX by_user ON posts(user_id);
+CREATE VIEW names AS SELECT nickname FROM users;
+CREATE TRIGGER t AFTER DELETE ON users BEGIN DELETE FROM posts WHERE user_id = old.id; END;
+INSERT INTO users VALUES (1, 'ana');
+INSERT INTO posts VALUES (5, 1, 'hola');
+SQL
+    cat > r_new.sql <<'SQL'
+CREATE TABLE cliente(id INTEGER PRIMARY KEY, alias TEXT NOT NULL CHECK (alias <> ''));
+CREATE TABLE posts(id INTEGER PRIMARY KEY, user_id INT REFERENCES cliente, title TEXT NOT NULL);
+CREATE INDEX by_user ON posts(user_id);
+CREATE VIEW names AS SELECT alias FROM cliente;
+CREATE TRIGGER t AFTER DELETE ON cliente BEGIN DELETE FROM posts WHERE user_id = old.id; END;
+SQL
+    set -- --rename users=cliente --rename users.nickname=alias
+    cp r.db checked.db
+    run 1 diff r.db r_new.sql "$@"
+    contains "> table users -> cliente"
+    contains "> column users.nickname -> alias"
+    run 0 check r.db r_new.sql "$@"
+    contains "every row fits"
+    cmp -s r.db checked.db || fail "check changed the database"
+    apply r.db r_new.sql "$@"
+    is r.db "SELECT id || alias FROM cliente" 1ana
+    is r.db "SELECT title FROM posts" hola
+    is r.db "SELECT * FROM names" ana
+    is r.db "DELETE FROM cliente; SELECT count(*) FROM posts" 0
+
+    # a rename of one column only, by the new table name, is enough on its own
+    echo "CREATE TABLE t(a TEXT, b INT);" > h_old.sql
+    echo "CREATE TABLE t(z TEXT, b INT);" > h_new.sql
+    sqlite3 h.db < h_old.sql
+    sqlite3 h.db "INSERT INTO t VALUES ('x', 1)"
+    run 0 migrate h.db h_new.sql
+    contains "column t.a and its data are deleted"
+    contains "hint: if t.a was renamed, add --rename t.a=z to keep its data"
+    run 0 check h.db h_new.sql
+    contains "hint: if t.a was renamed"
+    apply h.db h_new.sql --rename t.a=z
+    grep -q "RENAME COLUMN" step.sql || fail "expected a rename"
+    grep -qE "schemascope_new|WARNING" step.sql && fail "rebuilt or warned for a rename"
+    is h.db "SELECT z || b FROM t" x1
+    echo "CREATE TABLE u(z TEXT, b INT);" > h_table.sql
+    run 0 migrate h.db h_table.sql
+    contains "add --rename t=u to keep its rows"
+
+    # renames that do not match the schemas are refused
+    run 2 check r.db r_new.sql --rename nothing=cliente
+    contains "the old schema has no table or column nothing"
+    run 2 diff h.db h_table.sql --rename t=missing
+    contains "the new schema has no table missing"
+    run 2 migrate h.db h_table.sql --rename t.z
+    contains "expected old=new"
+    run 2 lint h.db --rename t=u
+
+    # the database is read, never written, even when check fails or cannot run
+    run 2 check missing.db u_new.sql
+    run 2 check c.db "$tests/old.sql" extra
+    [ ! -e missing.db ] || fail "check made a database"
 else
     echo "no sqlite3 command: database file tests skipped"
 fi

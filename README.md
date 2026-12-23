@@ -1,17 +1,21 @@
 # schemascope
 
-See what is in a SQLite database, what changed between two of them and what
-looks wrong, and get the SQL that updates one. A small command-line tool written
-in C.
+Keep a SQLite database in step with its schema. See what is in one, what
+changed, what looks wrong, whether its data fits a new schema, and get the SQL
+that updates it. A small command-line tool written in C.
 
 ```
-schemascope show <schema>        list tables, columns, keys and indexes
-schemascope diff <old> <new>     what changed from old to new
-schemascope lint <schema>        find common design mistakes
-schemascope migrate <old> <new>  write the SQL that turns old into new
+schemascope show <schema>            list tables, columns, keys and indexes
+schemascope diff <old> <new>         what changed from old to new
+schemascope lint <schema>            find common design mistakes
+schemascope check <database> <new>   will its data fit that schema?
+schemascope migrate <old> <new>      write the SQL that turns old into new
 ```
 
-`<schema>` is a database file **or** an SQL script. So you can compare the
+`<schema>`, `<old>` and `<new>` are database files or SQL scripts.
+[ROADMAP.md](ROADMAP.md) says where this is going.
+
+A schema can be a database file **or** an SQL script. So you can compare the
 `schema.sql` in your repository with the database that is really running.
 To export a script from a database, use `sqlite3 app.db .schema > schema.sql`.
 
@@ -36,6 +40,30 @@ $ schemascope diff schema.sql app.db
 ```
 
 Layout, comments, letter case and quoting do not count as changes.
+
+## check
+
+Will the data fit? `check` rehearses the migration on a temporary copy of the
+database and tells you, without touching the database itself.
+
+```console
+$ schemascope check app.db schema.sql
+deleted: column users.nickname, values in 4 rows
+posts: 1 of 3 rows does not fit
+  CHECK constraint failed: title <> ''
+    id 5
+users: 3 of 5 rows do not fit
+  NOT NULL constraint failed: users.email
+    id 11, id 13
+  UNIQUE constraint failed: users.email
+    id 12
+the migration would stop and change nothing
+```
+
+It names every row in the way at once, not only the first. It also reports
+values that a new column type would alter (`'007' -> 7`) and foreign keys that
+would end up pointing nowhere. The copy is made in a temporary file, so it needs
+about as much free space as the database.
 
 ## migrate
 
@@ -65,11 +93,23 @@ Read the file before you run it, above all the `-- WARNING` lines.
 - Without `-o` the SQL goes to standard output. In PowerShell use `-o`, because
   redirecting there can change the encoding and the line ends.
 
+### Renames
+
+From two schemas alone, a renamed column looks like one removed and one added,
+and its data would be deleted. Say what was renamed:
+
+```sh
+schemascope migrate app.db schema.sql -o migrate.sql \
+    --rename users=accounts --rename users.nickname=display_name
+```
+
+A table is `old=new` and a column `table.old=new`. `diff` and `check` take the
+same options. SQLite renames them, so views, triggers and foreign keys that
+mention the old name follow. When something looks renamed and you did not say
+so, `migrate` and `check` suggest the option.
+
 What it cannot do:
 
-- It cannot tell a rename from a removal. A renamed table or column looks like
-  one dropped and one new, so its data would be deleted. Rename it first with
-  `ALTER TABLE ... RENAME`, then run `migrate`.
 - A changed virtual table (FTS5 and the like) is only reported, and the exit
   code is 1.
 - It migrates the schema, not data: rows added by the new script are ignored.
@@ -115,8 +155,8 @@ table books (without rowid)
 
 | Code | Meaning |
 |------|---------|
-| 0 | nothing to report, or the SQL was written |
-| 1 | differences (`diff`), problems (`lint`), or something `migrate` leaves to you |
+| 0 | nothing to report, the data fits (`check`), or the SQL was written |
+| 1 | differences (`diff`), problems (`lint`), data that does not fit (`check`), or something left to you |
 | 2 | wrong usage, or a file could not be read or written |
 
 A CI job can run `schemascope diff schema.sql app.db` and fail when the
@@ -144,6 +184,7 @@ Linux:
 sudo apt install build-essential libsqlite3-dev sqlite3
 make
 make test
+make random
 ```
 
 Windows, with [MSYS2](https://www.msys2.org/) (UCRT64 shell):
@@ -153,13 +194,15 @@ pacman -S mingw-w64-ucrt-x86_64-gcc mingw-w64-ucrt-x86_64-sqlite3
 ```
 
 Then run `.\build.bat` in the project folder. To test, run
-`sh tests/run.sh ./schemascope.exe` in Git Bash or MSYS2.
+`sh tests/run.sh ./schemascope.exe` in Git Bash or MSYS2, and
+`python tests/random_migrations.py ./schemascope.exe` for the random cases.
 
 The Windows program is linked statically, so `schemascope.exe` runs on its own.
 
 ## Limits
 
-- A renamed table or column shows as one removed and one added.
+- A renamed table or column shows as one removed and one added, unless you say
+  so with `--rename`.
 - `lint` skips virtual tables.
 
 ## Source
@@ -167,8 +210,12 @@ The Windows program is linked statically, so `schemascope.exe` runs on its own.
 | File | What it does |
 |------|--------------|
 | `src/schema.c` | reads a database or script into structs |
-| `src/sql.c` | splits and compares `CREATE TABLE` text |
-| `src/show.c`, `diff.c`, `lint.c`, `migrate.c` | one command each |
+| `src/sql.c` | splits and compares SQL text |
+| `src/run.c` | opens databases safely, copies them, runs statements |
+| `src/rename.c` | reads `--rename` and applies it to the old schema |
+| `src/show.c`, `diff.c`, `lint.c`, `check.c`, `migrate.c` | one command each |
+| `tests/run.sh` | fixed cases |
+| `tests/random_migrations.py` | random schemas with rows, migrated and verified |
 
 ## License
 

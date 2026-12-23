@@ -1,8 +1,31 @@
 #include "sql.h"
-#include "util.h"
 
 #include <ctype.h>
 #include <sqlite3.h>
+
+void sql_add_name(Str *out, const char *name)
+{
+    str_add(out, "\"");
+    for (; *name; name++)
+        str_addn(out, *name == '"' ? "\"\"" : name, *name == '"' ? 2 : 1);
+    str_add(out, "\"");
+}
+
+size_t sql_statement_length(char *script)
+{
+    char *p = script;
+    for (; *p; p++) {
+        if (*p != ';')
+            continue;
+        char next = p[1];
+        p[1] = '\0';
+        int whole = sqlite3_complete(script); /* not inside a string or BEGIN */
+        p[1] = next;
+        if (whole)
+            return (size_t)(p + 1 - script);
+    }
+    return (size_t)(p - script);
+}
 
 const char *sql_skip_blank(const char *p)
 {

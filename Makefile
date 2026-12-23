@@ -19,7 +19,13 @@ $(BIN): $(SOURCES) $(wildcard src/*.h)
 test: $(BIN)
 	sh tests/run.sh ./$(BIN)
 
+PYTHON ?= python3
+CASES  ?= 500
+
+random: $(BIN)
+	$(PYTHON) tests/random_migrations.py ./$(BIN) $(CASES)
+
 clean:
 	rm -f $(BIN)
 
-.PHONY: test clean
+.PHONY: test random clean

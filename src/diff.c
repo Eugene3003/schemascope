@@ -194,15 +194,38 @@ static int diff_objects(const char *kind, const Object *a, int na,
     return changes;
 }
 
-int cmd_diff(const Schema *before, const Schema *after)
+static void print_renames(const Renames *renames)
 {
+    for (int columns = 0; columns <= 1; columns++)
+        for (int i = 0; i < renames->count; i++) {
+            const Rename *x = &renames->list[i];
+            if (!x->column != !columns)
+                continue;
+            if (!x->column)
+                printf("> table %s -> %s\n", x->table, x->to);
+            else
+                printf("> column %s.%s -> %s\n", x->table, x->column, x->to);
+        }
+}
+
+int cmd_diff(const Schema *before, const Schema *after,
+             const Renames *renames)
+{
+    Schema renamed = {0};
+    if (renames->count) {
+        if (renames_apply(renames, before, &renamed) != 0)
+            return 2;
+        print_renames(renames);
+        before = &renamed;
+    }
     /* Separate statements: they print, so their order matters. */
-    int changes = diff_tables(before, after);
+    int changes = renames->count + diff_tables(before, after);
     changes += diff_objects("view", before->views, before->nviews,
                             after->views, after->nviews);
     changes += diff_objects("trigger", before->triggers, before->ntriggers,
                             after->triggers, after->ntriggers);
     if (!changes)
         puts("no differences");
+    schema_free(&renamed);
     return changes ? 1 : 0;
 }
