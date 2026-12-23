@@ -301,16 +301,19 @@ SQL
     run 2 migrate "$tests/old.sql" "$tests/new.sql" -o start.db
     contains "already exists"
     run 0 diff kept.db start.db
-    # a database edited by hand must not smuggle commands into the script
+    # A database edited by hand must not smuggle commands into the script.
+    # Newer SQLite refuses to read such a file at all; with an older one, which
+    # reads it, schemascope has to refuse to write.
     sqlite3 evil.db "CREATE TABLE t(a); CREATE VIEW v AS SELECT a FROM t"
-    sqlite3 -unsafe-testing evil.db "PRAGMA writable_schema=ON;
-        UPDATE sqlite_master SET sql = sql || ';' || char(10) || '.shell echo no' WHERE name = 'v'" \
-        > apply.log 2>&1 ||
-        sqlite3 evil.db "PRAGMA writable_schema=ON;
-            UPDATE sqlite_master SET sql = sql || ';' || char(10) || '.shell echo no' WHERE name = 'v'"
-    is evil.db "SELECT count(*) FROM sqlite_master WHERE sql LIKE '%.shell%'" 1
+    edit="PRAGMA writable_schema=ON; UPDATE sqlite_master
+        SET sql = sql || ';' || char(10) || '.shell echo no' WHERE name = 'v'"
+    sqlite3 -unsafe-testing evil.db "$edit" > apply.log 2>&1 ||
+        sqlite3 evil.db "$edit" > apply.log 2>&1
+    grep -q "shell echo no" evil.db || fail "the tampered database was not made"
     run 2 migrate "$tests/old.sql" evil.db
-    contains "more than one statement"
+    grep -q "^\.shell" "$tmp/out" && fail "a hidden command reached the script"
+    grep -qE "more than one statement|malformed database schema" "$tmp/out" ||
+        fail "the tampered database was refused for another reason"
 
     # but semicolons inside a trigger, a string or a comment are one statement
     cat > semi.sql <<'SQL'
