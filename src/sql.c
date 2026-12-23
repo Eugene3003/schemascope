@@ -82,7 +82,7 @@ static char *normalize(const char *p, const char *end)
     while ((p = sql_skip_blank(p)) < end && *p) {
         const char *next = token_end(p);
         if (out.len)
-            str_add(&out, "\x1f"); /* keeps "a b" apart from a b */
+            str_addn(&out, &(char){SQL_SEPARATOR}, 1); /* "a b" is not a b */
 
         if (*p == '\'') { /* a string value: keep it exactly */
             str_addn(&out, p, (size_t)(next - p));
@@ -107,8 +107,46 @@ char *sql_normalize(const char *sql)
     return normalize(sql, sql + strlen(sql));
 }
 
+int sql_same(const char *a, const char *b)
+{
+    if (!a || !b)
+        return a == b;
+    char *x = sql_normalize(a), *y = sql_normalize(b);
+    int same = strcmp(x, y) == 0;
+    free(x);
+    free(y);
+    return same;
+}
+
+int sql_mentions(const char *sql, const char *name)
+{
+    Str lower = {0};
+    add_lower(&lower, name, name + strlen(name));
+    char *wanted = str_take(&lower), *text = sql_normalize(sql);
+    size_t length = strlen(wanted);
+
+    int found = 0;
+    for (const char *t = text; t && !found;) {
+        const char *end = strchr(t, SQL_SEPARATOR);
+        size_t size = end ? (size_t)(end - t) : strlen(t);
+        found = size == length && memcmp(t, wanted, length) == 0;
+        t = end ? end + 1 : NULL;
+    }
+    free(wanted);
+    free(text);
+    return found;
+}
+
+const char *sql_body(const char *create_table)
+{
+    const char *p = create_table;
+    while (*(p = sql_skip_blank(p)) && *p != '(')
+        p = token_end(p);
+    return p;
+}
+
 /* The same text on one line: comments gone, each gap a single space. */
-static char *tidy(const char *p, const char *end)
+static char *join(const char *p, const char *end)
 {
     Str out = {0};
     const char *last = NULL;
@@ -119,7 +157,13 @@ static char *tidy(const char *p, const char *end)
         str_addn(&out, p, (size_t)(next - p));
         p = last = next;
     }
-    char *text = str_take(&out);
+    return str_take(&out);
+}
+
+/* join() made safe to print. */
+static char *tidy(const char *p, const char *end)
+{
+    char *text = join(p, end);
     char *safe = xstrclean(text);
     free(text);
     return safe;
@@ -144,6 +188,7 @@ static void add_item(const char *p, const char *end, Item **items, int *count)
         return;
     Item *item = PUSH(*items, *count);
     const char *after_name = token_end(p);
+    item->sql = join(p, end);
 
     if (is_constraint(p, after_name)) {
         item->text = tidy(p, end);
@@ -195,6 +240,7 @@ void sql_free_items(Item *items, int count)
         free(items[i].name);
         free(items[i].text);
         free(items[i].key);
+        free(items[i].sql);
     }
     free(items);
 }

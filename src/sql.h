@@ -2,6 +2,9 @@
 #ifndef SCHEMASCOPE_SQL_H
 #define SCHEMASCOPE_SQL_H
 
+/* In a normalized text the tokens are separated by this. */
+#define SQL_SEPARATOR '\x1f'
+
 /* Skip white space and comments. */
 const char *sql_skip_blank(const char *p);
 
@@ -9,11 +12,21 @@ const char *sql_skip_blank(const char *p);
  * names do not count as differences. The caller frees it. */
 char *sql_normalize(const char *sql);
 
+/* Do the two say the same, comparing them normalized? */
+int sql_same(const char *a, const char *b);
+
+/* Does the text use this name anywhere? */
+int sql_mentions(const char *sql, const char *name);
+
+/* From the first parenthesis on: the part of CREATE TABLE after the name. */
+const char *sql_body(const char *create_table);
+
 /* One entry between the parentheses of CREATE TABLE. */
 typedef struct {
     char *name; /* the column, or NULL for a table constraint */
     char *text; /* the definition as written, on one line, safe to print */
     char *key;  /* the definition normalized, to compare with */
+    char *sql;  /* the whole entry on one line, exact, to run again */
 } Item;
 
 /* Split CREATE TABLE into its entries. Returns how many. */

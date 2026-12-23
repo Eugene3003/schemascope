@@ -6,14 +6,18 @@
 #ifdef _WIN32
 #include <windows.h>
 #include <shellapi.h>
+#include <fcntl.h>
+#include <io.h>
 #endif
 
-#define VERSION "0.1.0"
+#define VERSION "0.2.0"
 
 static const char USAGE[] =
     "Usage: schemascope show <schema>        list what is in a database\n"
     "       schemascope diff <old> <new>     what changed from old to new\n"
     "       schemascope lint <schema>        find common design mistakes\n"
+    "       schemascope migrate <old> <new> [-o <file>]\n"
+    "                                        write SQL that turns old into new\n"
     "\n"
     "<schema> is a SQLite database file or an SQL script.\n"
     "Exit code: 0 nothing to report, 1 differences or problems, 2 error.\n";
@@ -67,9 +71,15 @@ int main(int argc, char **argv)
         return 0;
     }
 
+    int migrating = !strcmp(command, "migrate");
     int files = !strcmp(command, "show") || !strcmp(command, "lint") ? 1
-                : !strcmp(command, "diff")                           ? 2
+                : !strcmp(command, "diff") || migrating              ? 2
                                                                      : 0;
+    const char *output = NULL;
+    if (migrating && argc == 6 && !strcmp(argv[4], "-o")) {
+        output = argv[5];
+        argc = 4;
+    }
     if (!files || argc != files + 2) {
         fputs(USAGE, stderr);
         return 2;
@@ -79,7 +89,13 @@ int main(int argc, char **argv)
     int code = 2;
     if (schema_load(argv[2], &first) == 0 &&
         (files == 1 || schema_load(argv[3], &second) == 0)) {
-        if (files == 2)
+        if (migrating) {
+#ifdef _WIN32
+            if (!output) /* keep line ends as they are inside SQL strings */
+                _setmode(_fileno(stdout), _O_BINARY);
+#endif
+            code = cmd_migrate(&first, &second, output);
+        } else if (files == 2)
             code = cmd_diff(&first, &second);
         else if (!strcmp(command, "show"))
             code = cmd_show(&first);

@@ -43,6 +43,7 @@ typedef struct {
     int strict;
     int is_virtual;
     int unreadable; /* SQLite cannot describe its columns */
+    int order;      /* place in the database: the order of creation */
     Column *columns;
     int ncolumns;
     Index *indexes;
@@ -55,6 +56,7 @@ typedef struct { /* a view or a trigger */
     char *name;
     char *on; /* the table a trigger belongs to; NULL for a view */
     char *sql;
+    int order;
 } Object;
 
 typedef struct {
@@ -74,6 +76,10 @@ void schema_free(Schema *s);
 const Table *schema_table(const Schema *s, const char *name);
 const Column *table_column(const Table *t, const char *name);
 int table_pk_columns(const Table *t);
+/* The INTEGER PRIMARY KEY column that is the row id, or NULL. */
+const Column *table_rowid_column(const Table *t);
+/* An index made with CREATE INDEX, or NULL. */
+const Index *table_index(const Table *t, const char *name);
 
 /* Text forms shared by the commands. */
 const char *table_options(const Table *t); /* "strict", "virtual", ... or "" */

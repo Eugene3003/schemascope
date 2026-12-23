@@ -5,17 +5,6 @@
 
 #include <sqlite3.h>
 
-static int same_sql(const char *a, const char *b)
-{
-    if (!a || !b)
-        return a == b;
-    char *x = sql_normalize(a), *y = sql_normalize(b);
-    int same = strcmp(x, y) == 0;
-    free(x);
-    free(y);
-    return same;
-}
-
 /* ---- columns and table constraints, as written in CREATE TABLE ---- */
 
 static const Item *find_column(const Item *items, int count, const char *name)
@@ -80,15 +69,6 @@ static void diff_items(const Item *a, int na, const Item *b, int nb, Str *out)
 
 /* ---- indexes made with CREATE INDEX ---- */
 
-static const Index *named_index(const Table *t, const char *name)
-{
-    for (int i = 0; i < t->nindexes; i++)
-        if (t->indexes[i].origin == 'c' &&
-            sqlite3_stricmp(t->indexes[i].name, name) == 0)
-            return &t->indexes[i];
-    return NULL;
-}
-
 static char *index_text(const Index *ix)
 {
     Str s = {0};
@@ -105,8 +85,8 @@ static void diff_indexes(const Table *a, const Table *b, Str *out)
         const Index *before = &a->indexes[i];
         if (before->origin != 'c')
             continue;
-        const Index *after = named_index(b, before->name);
-        if (after && same_sql(before->sql, after->sql))
+        const Index *after = table_index(b, before->name);
+        if (after && sql_same(before->sql, after->sql))
             continue;
 
         char *x = index_text(before);
@@ -122,7 +102,7 @@ static void diff_indexes(const Table *a, const Table *b, Str *out)
     }
     for (int i = 0; i < b->nindexes; i++) {
         const Index *after = &b->indexes[i];
-        if (after->origin != 'c' || named_index(a, after->name))
+        if (after->origin != 'c' || table_index(a, after->name))
             continue;
         char *y = index_text(after);
         str_addf(out, "    + index %s %s\n", after->name, y);
@@ -132,26 +112,31 @@ static void diff_indexes(const Table *a, const Table *b, Str *out)
 
 /* ---- the whole schema ---- */
 
-static int diff_table(const Table *a, const Table *b)
+void table_definition_changes(const Table *a, const Table *b, Str *out)
 {
-    Str out = {0};
+    size_t start = out->len;
     const char *x = table_options(a), *y = table_options(b);
     if (strcmp(x, y) != 0)
-        str_addf(&out, "    ~ options: %s -> %s\n", *x ? x : "none",
+        str_addf(out, "    ~ options: %s -> %s\n", *x ? x : "none",
                  *y ? y : "none");
 
     if (!a->is_virtual && !b->is_virtual) {
         Item *before, *after;
         int nbefore = sql_items(a->sql, &before);
         int nafter = sql_items(b->sql, &after);
-        diff_items(before, nbefore, after, nafter, &out);
+        diff_items(before, nbefore, after, nafter, out);
         sql_free_items(before, nbefore);
         sql_free_items(after, nafter);
     }
     /* The safety net: never call two different definitions the same. */
-    if (!out.len && !same_sql(a->sql, b->sql))
-        str_add(&out, "    ~ definition changed\n");
+    if (out->len == start && !sql_same(a->sql, b->sql))
+        str_add(out, "    ~ definition changed\n");
+}
 
+static int diff_table(const Table *a, const Table *b)
+{
+    Str out = {0};
+    table_definition_changes(a, b, &out);
     diff_indexes(a, b, &out);
 
     char *lines = str_take(&out);
@@ -198,7 +183,7 @@ static int diff_objects(const char *kind, const Object *a, int na,
             printf("+ %s %s\n", kind, b[j++].name);
             changes++;
         } else {
-            if (!same_sql(a[i].sql, b[j].sql)) {
+            if (!sql_same(a[i].sql, b[j].sql)) {
                 printf("~ %s %s (definition changed)\n", kind, a[i].name);
                 changes++;
             }

@@ -285,7 +285,8 @@ static int load_foreign_keys(sqlite3 *db, const char *name, Table *t)
     return rc == SQLITE_DONE ? 0 : -1;
 }
 
-static int load_table(sqlite3 *db, const char *name, const char *sql, Schema *s)
+static int load_table(sqlite3 *db, const char *name, const char *sql,
+                      int order, Schema *s)
 {
     sqlite3_stmt *st = query(db,
         "SELECT type, wr, strict FROM pragma_table_list(?1)"
@@ -314,6 +315,7 @@ static int load_table(sqlite3 *db, const char *name, const char *sql, Schema *s)
     t->is_virtual = is_virtual;
     t->without_rowid = without_rowid;
     t->strict = strict;
+    t->order = order;
 
     if (load_columns(db, name, t) != 0) {
         if (!is_virtual)
@@ -333,16 +335,16 @@ static int load_objects(sqlite3 *db, const char *path, Schema *s,
     sqlite3_stmt *st = query(db,
         "SELECT type, name, tbl_name, sql FROM sqlite_master"
         " WHERE type IN ('table', 'view', 'trigger', 'index')"
-        " AND name NOT LIKE 'sqlite!_%' ESCAPE '!'", NULL);
+        " AND name NOT LIKE 'sqlite!_%' ESCAPE '!' ORDER BY rowid", NULL);
 
-    int rc = SQLITE_ERROR;
+    int rc = SQLITE_ERROR, order = 0;
     while (st && (rc = sqlite3_step(st)) == SQLITE_ROW) {
         const char *type = text(st, 0), *name = text(st, 1);
         const char *on = text(st, 2), *sql = text(st, 3);
         if (!type || !name)
             continue;
         if (strcmp(type, "table") == 0) {
-            if (load_table(db, name, sql, s) != 0) {
+            if (load_table(db, name, sql, order++, s) != 0) {
                 rc = SQLITE_ERROR;
                 break;
             }
@@ -355,6 +357,7 @@ static int load_objects(sqlite3 *db, const char *path, Schema *s,
             o->name = xstrclean(name);
             o->on = view ? NULL : xstrclean(on);
             o->sql = xstrdup(sql);
+            o->order = order++;
         }
     }
     if (rc != SQLITE_DONE) /* report before finalize() clears the message */
@@ -515,6 +518,28 @@ int table_pk_columns(const Table *t)
     for (int i = 0; i < t->ncolumns; i++)
         n += t->columns[i].pk > 0;
     return n;
+}
+
+const Column *table_rowid_column(const Table *t)
+{
+    if (t->without_rowid || t->is_virtual || table_pk_columns(t) != 1)
+        return NULL;
+    for (int i = 0; i < t->nindexes; i++)
+        if (t->indexes[i].origin == 'p') /* a primary key with its own index */
+            return NULL;
+    for (int i = 0; i < t->ncolumns; i++)
+        if (t->columns[i].pk)
+            return &t->columns[i];
+    return NULL;
+}
+
+const Index *table_index(const Table *t, const char *name)
+{
+    for (int i = 0; i < t->nindexes; i++)
+        if (t->indexes[i].origin == 'c' &&
+            sqlite3_stricmp(t->indexes[i].name, name) == 0)
+            return &t->indexes[i];
+    return NULL;
 }
 
 const char *table_options(const Table *t)

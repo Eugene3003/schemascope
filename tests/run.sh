@@ -117,6 +117,218 @@ if command -v sqlite3 > /dev/null; then
     run 0 show ghost.db
     contains "columns unknown"
     run 0 lint ghost.db
+
+    # ---- migrate: change databases that hold rows, then look at them ----
+
+    # apply <database> <new schema>: write the SQL, run it, compare
+    apply() {
+        rm -f step.sql
+        run 0 migrate "$1" "$2" -o step.sql
+        sqlite3 "$1" ".read step.sql" > apply.log 2>&1 || {
+            fail "migrating $1 to $2"
+            cat apply.log
+        }
+        run 0 diff "$1" "$2"
+    }
+    # is <database> <query> <expected answer>
+    is() {
+        got=$(sqlite3 "$1" "$2" | tr -d '\r')
+        [ "$got" = "$3" ] || fail "$2 gave '$got', expected '$3'"
+    }
+
+    sqlite3 m.db < "$tests/old.sql"
+    sqlite3 m.db <<'SQL'
+INSERT INTO users VALUES (7, 'ana@example.com', 'ana'), (9, 'luis@example.com', NULL);
+INSERT INTO posts VALUES (3, 7, 'hola'), (4, 9, 'adios');
+SQL
+    cp m.db start.db
+    apply m.db "$tests/new.sql"
+    contains "no differences"
+    is m.db "SELECT group_concat(id || email, ' ') FROM users" "7ana@example.com 9luis@example.com"
+    is m.db "SELECT count(*) FROM posts" 2
+    apply m.db "$tests/old.sql"
+    is m.db "SELECT count(*) FROM posts" 2
+    run 0 migrate m.db "$tests/old.sql"
+    contains "nothing to change"
+
+    # without -o the SQL goes to standard output
+    run 0 migrate start.db "$tests/new.sql"
+    contains "BEGIN IMMEDIATE;"
+    contains "warning: column users.nickname and its data are deleted"
+
+    # a migration that cannot finish must change nothing
+    sqlite3 start.db "UPDATE users SET email = NULL WHERE id = 9"
+    cp start.db kept.db
+    rm -f step.sql
+    run 0 migrate start.db "$tests/new.sql" -o step.sql
+    sqlite3 start.db ".read step.sql" > apply.log 2>&1 && fail "a NULL in a NOT NULL column went through"
+    sqlite3 start.db < step.sql > apply.log 2>&1 && fail "same, read from standard input"
+    run 0 diff kept.db start.db
+    is start.db "SELECT count(*) || nickname FROM users WHERE id = 7" 1ana
+
+    # a byte order mark (PowerShell and some editors add one) must not switch
+    # off stopping at the first error
+    { printf '\357\273\277'; cat step.sql; } > marked.sql
+    sqlite3 start.db ".read marked.sql" > apply.log 2>&1
+    sqlite3 start.db < marked.sql > apply.log 2>&1
+    run 0 diff kept.db start.db
+    is start.db "SELECT count(*) || nickname FROM users WHERE id = 7" 1ana
+
+    # nor may it break a foreign key
+    echo "CREATE TABLE p(id INTEGER PRIMARY KEY); CREATE TABLE c(id INTEGER PRIMARY KEY, p INT);" > fk_old.sql
+    echo "CREATE TABLE p(id INTEGER PRIMARY KEY); CREATE TABLE c(id INTEGER PRIMARY KEY, p INT REFERENCES p);" > fk_new.sql
+    sqlite3 fk.db < fk_old.sql
+    sqlite3 fk.db "INSERT INTO c VALUES (1, 999)"
+    rm -f step.sql
+    run 0 migrate fk.db fk_new.sql -o step.sql
+    sqlite3 fk.db ".read step.sql" > apply.log 2>&1 && fail "a broken foreign key went through"
+    run 0 diff fk_old.sql fk.db
+
+    # new columns at the end are added in place, without rebuilding
+    echo "CREATE TABLE t(id INTEGER PRIMARY KEY, name TEXT, CHECK (name <> '')); CREATE VIEW v AS SELECT name FROM t;" > add_old.sql
+    echo "CREATE TABLE t(id INTEGER PRIMARY KEY, name TEXT, score INT NOT NULL DEFAULT 0, up INT REFERENCES t, shout TEXT AS (upper(name)), CHECK (name <> '')); CREATE VIEW v AS SELECT name FROM t;" > add_new.sql
+    sqlite3 add.db < add_old.sql
+    sqlite3 add.db "INSERT INTO t VALUES (1, 'ana')"
+    apply add.db add_new.sql
+    grep -q "ADD COLUMN" step.sql || fail "expected ADD COLUMN"
+    grep -qE "schemascope_new|DROP VIEW" step.sql && fail "rebuilt a table to add a column"
+    is add.db "SELECT shout || score FROM t" ANA0
+
+    # row ids and AUTOINCREMENT counters survive a rebuild
+    echo "CREATE TABLE notes(body TEXT); CREATE TABLE tickets(id INTEGER PRIMARY KEY AUTOINCREMENT, title TEXT);" > keep_old.sql
+    echo "CREATE TABLE notes(body TEXT NOT NULL); CREATE TABLE tickets(id INTEGER PRIMARY KEY AUTOINCREMENT, title TEXT NOT NULL);" > keep_new.sql
+    sqlite3 keep.db < keep_old.sql
+    sqlite3 keep.db <<'SQL'
+INSERT INTO notes VALUES ('a'), ('b'), ('c');
+DELETE FROM notes WHERE body = 'a';
+INSERT INTO tickets(title) VALUES ('x'), ('y'), ('z');
+DELETE FROM tickets WHERE id = 3;
+SQL
+    apply keep.db keep_new.sql
+    is keep.db "SELECT group_concat(rowid) FROM notes" "2,3"
+    is keep.db "INSERT INTO tickets(title) VALUES ('w'); SELECT max(id) FROM tickets" 4
+
+    # quotes, spaces and brackets in names; semicolons inside strings
+    cat > odd_old.sql <<'SQL'
+CREATE TABLE "my ""table""" ("first name" TEXT, [x y] INT);
+CREATE INDEX "an index" ON "my ""table""" ("first name");
+SQL
+    cat > odd_new.sql <<'SQL'
+CREATE TABLE "my ""table""" ("first name" TEXT NOT NULL, [x y] INT, `e)f` TEXT DEFAULT 'a; -- b');
+CREATE INDEX "an index" ON "my ""table""" ("first name", [x y]);
+SQL
+    sqlite3 odd.db < odd_old.sql
+    echo "INSERT INTO \"my \"\"table\"\"\" VALUES ('n', 1);" | sqlite3 odd.db
+    apply odd.db odd_new.sql
+    echo 'SELECT [e)f] FROM "my ""table""";' | sqlite3 odd.db | grep -qF "a; -- b" || fail "row or default lost"
+
+    # WITHOUT ROWID, STRICT, generated columns, full-text search, views on views
+    sqlite3 f.db < "$tests/features.sql"
+    sqlite3 f.db <<'SQL'
+INSERT INTO authors(id, name, born) VALUES (1, 'Gabriela', 1889);
+INSERT INTO books(author_id, title, price) VALUES (1, 'Lagar', 15), (1, 'Tala', 30);
+INSERT INTO settings VALUES ('author:1', 'x');
+INSERT INTO notes(body) VALUES ('hola');
+SQL
+    apply f.db "$tests/features2.sql"
+    is f.db "SELECT group_concat(label) FROM books" "lagar,tala"
+    is f.db "SELECT title FROM cheapest" Lagar
+    is f.db "SELECT count(*) FROM notes WHERE notes MATCH 'hola'" 1
+    is f.db "DELETE FROM authors; SELECT count(*) FROM settings" 0
+    apply f.db "$tests/features.sql"
+    is f.db "SELECT count(*) FROM books" 2
+
+    # between two schemas with nothing in common
+    apply f.db "$tests/new.sql"
+
+    # refused <database> <new schema>: the script must fail and change nothing
+    refused() {
+        cp "$1" untouched.db
+        rm -f step.sql
+        run 0 migrate "$1" "$2" -o step.sql
+        sqlite3 "$1" ".read step.sql" > apply.log 2>&1 &&
+            fail "migrating $1 to $2 should have stopped"
+        run 0 diff untouched.db "$1"
+    }
+
+    # a table that says ON CONFLICT REPLACE or IGNORE must not eat rows
+    for rule in REPLACE IGNORE; do
+        rm -f dup.db
+        sqlite3 dup.db "CREATE TABLE t(x TEXT); INSERT INTO t VALUES ('a'), ('a')"
+        echo "CREATE TABLE t(x TEXT UNIQUE ON CONFLICT $rule);" > dup.sql
+        refused dup.db dup.sql
+        is dup.db "SELECT count(*) FROM t" 2
+    done
+
+    # rows that already break a foreign key do not block other changes
+    sqlite3 orphan.db "CREATE TABLE p(id INTEGER PRIMARY KEY); CREATE TABLE c(p REFERENCES p, n TEXT); INSERT INTO c VALUES (999, 'x')"
+    echo "CREATE TABLE p(id INTEGER PRIMARY KEY); CREATE TABLE c(p REFERENCES p, n TEXT NOT NULL);" > orphan.sql
+    apply orphan.db orphan.sql
+    is orphan.db "SELECT p || n FROM c" 999x
+
+    # SQLite cannot check a mismatched key: the migration still has to work
+    echo "CREATE TABLE p(a); CREATE TABLE c(a REFERENCES p(a));" > loose.sql
+    echo "CREATE TABLE p(a PRIMARY KEY); CREATE TABLE c(a REFERENCES p(a));" > tight.sql
+    sqlite3 mm.db < loose.sql
+    sqlite3 mm.db "INSERT INTO p VALUES (1); INSERT INTO c VALUES (1)"
+    apply mm.db tight.sql
+    apply mm.db loose.sql
+    grep -q "foreign keys are not checked" step.sql || fail "no word about the unchecked keys"
+    is mm.db "SELECT count(*) FROM c" 1
+
+    # changes that alter what is stored are announced
+    echo "CREATE TABLE t(code TEXT, total INTEGER);" > type_old.sql
+    echo "CREATE TABLE t(code INTEGER, total INTEGER AS (1));" > type_new.sql
+    run 0 migrate type_old.sql type_new.sql
+    contains "the type of t.code changes to INTEGER"
+    contains "column t.total becomes generated"
+
+    # a column added while a view that others read is being replaced
+    echo "CREATE TABLE t(a); CREATE VIEW one AS SELECT a FROM t; CREATE VIEW two AS SELECT * FROM one;" > view_old.sql
+    echo "CREATE TABLE t(a, b); CREATE VIEW one AS SELECT a, b FROM t; CREATE VIEW two AS SELECT * FROM one;" > view_new.sql
+    sqlite3 view.db < view_old.sql
+    sqlite3 view.db "INSERT INTO t VALUES ('x')"
+    apply view.db view_new.sql
+    is view.db "SELECT * FROM two" "x|"
+
+    # what it cannot migrate, it says, and the exit code shows
+    echo "CREATE VIRTUAL TABLE s USING fts5(a); CREATE TABLE t(x);" > virtual_old.sql
+    echo "CREATE VIRTUAL TABLE s USING fts5(a, b); CREATE TABLE t(x);" > virtual_new.sql
+    run 1 migrate virtual_old.sql virtual_new.sql
+    contains "virtual table s changed and is NOT migrated"
+
+    # it never overwrites a file
+    run 2 migrate "$tests/old.sql" "$tests/new.sql" -o start.db
+    contains "already exists"
+    run 0 diff kept.db start.db
+    # a database edited by hand must not smuggle commands into the script
+    sqlite3 evil.db "CREATE TABLE t(a); CREATE VIEW v AS SELECT a FROM t"
+    sqlite3 -unsafe-testing evil.db "PRAGMA writable_schema=ON;
+        UPDATE sqlite_master SET sql = sql || ';' || char(10) || '.shell echo no' WHERE name = 'v'" \
+        > apply.log 2>&1 ||
+        sqlite3 evil.db "PRAGMA writable_schema=ON;
+            UPDATE sqlite_master SET sql = sql || ';' || char(10) || '.shell echo no' WHERE name = 'v'"
+    is evil.db "SELECT count(*) FROM sqlite_master WHERE sql LIKE '%.shell%'" 1
+    run 2 migrate "$tests/old.sql" evil.db
+    contains "more than one statement"
+
+    # but semicolons inside a trigger, a string or a comment are one statement
+    cat > semi.sql <<'SQL'
+CREATE TABLE t(a DEFAULT 'x;
+.y', b /* ; */);
+CREATE TRIGGER g AFTER INSERT ON t BEGIN
+    SELECT CASE WHEN 1 THEN 2 END; -- ;
+    SELECT 'end;';
+END;
+SQL
+    sqlite3 semi.db "CREATE TABLE u(x)"
+    apply semi.db semi.sql
+
+    # names with control codes are refused, before any file is made
+    rm -f never.sql
+    run 2 migrate escape.sql "$tests/old.sql" -o never.sql
+    contains "control characters"
+    [ -e never.sql ] && fail "a refused migration left a file behind"
 else
     echo "no sqlite3 command: database file tests skipped"
 fi

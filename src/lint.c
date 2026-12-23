@@ -59,21 +59,34 @@ static int is_unique_key(const Table *t, char **names, int n)
     return 0;
 }
 
-/* INTEGER PRIMARY KEY is the row id: fast to search, with no index listed. */
-static int is_rowid(const Table *t, const char *name)
+/* Would SQLite answer "foreign key mismatch" for this key? */
+static int is_mismatch(const Table *parent, const ForeignKey *fk)
 {
-    const Column *c = table_column(t, name);
-    if (!c || !c->pk || table_pk_columns(t) != 1 || t->without_rowid)
+    if (parent->is_virtual)
         return 0;
-    for (int i = 0; i < t->nindexes; i++)
-        if (t->indexes[i].origin == 'p')
-            return 0;
-    return 1;
+    if (!fk->to[0])
+        return table_pk_columns(parent) != fk->ncolumns;
+    return !is_unique_key(parent, fk->to, fk->ncolumns);
+}
+
+int schema_has_key_mismatch(const Schema *s)
+{
+    for (int i = 0; i < s->ntables; i++)
+        for (int j = 0; j < s->tables[i].nkeys; j++) {
+            const ForeignKey *fk = &s->tables[i].keys[j];
+            const Table *parent = schema_table(s, fk->parent);
+            if (parent && is_mismatch(parent, fk))
+                return 1;
+        }
+    return 0;
 }
 
 static int has_index_for(const Table *t, const ForeignKey *fk)
 {
-    if (fk->ncolumns == 1 && is_rowid(t, fk->from[0]))
+    /* INTEGER PRIMARY KEY is the row id: fast, with no index listed. */
+    const Column *rowid = table_rowid_column(t);
+    if (fk->ncolumns == 1 && rowid &&
+        sqlite3_stricmp(rowid->name, fk->from[0]) == 0)
         return 1;
     for (int i = 0; i < t->nindexes; i++)
         if (starts_with(&t->indexes[i], fk->from, fk->ncolumns))
@@ -112,12 +125,12 @@ static void check_key(const Schema *s, const Table *t, const ForeignKey *fk,
         if (missing)
             problem(count, "%s(%s): refers to missing column %s.%s", t->name,
                     from, parent->name, missing);
-        else if (fk->to[0] && !is_unique_key(parent, fk->to, fk->ncolumns))
+        else if (is_mismatch(parent, fk) && fk->to[0])
             problem(count,
                     "%s(%s): %s(%s) is not a primary key or UNIQUE, so SQLite "
                     "reports \"foreign key mismatch\"",
                     t->name, from, parent->name, to);
-        else if (!fk->to[0] && table_pk_columns(parent) != fk->ncolumns)
+        else if (is_mismatch(parent, fk))
             problem(count,
                     "%s(%s): the primary key of %s does not match, so SQLite "
                     "reports \"foreign key mismatch\"",
