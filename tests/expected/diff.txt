@@ -1,0 +1,12 @@
+~ table posts
+    ~ column title: TEXT NOT NULL -> TEXT NOT NULL CHECK (title <> '')
+    ~ index posts_by_user: (user_id) -> (user_id, title)
+    ~ index posts_titled: definition changed
+- table sessions
++ table tags
+~ table users
+    ~ column email: TEXT -> TEXT NOT NULL UNIQUE
+    - column nickname TEXT
+    + column created_at TEXT DEFAULT CURRENT_TIMESTAMP
+~ view titles (definition changed)
++ trigger posts_trim

@@ -1,0 +1,27 @@
+table authors
+  id    INTEGER  primary key
+  name  TEXT     not null
+  born  INTEGER
+  unique (name)
+
+table books (without rowid)
+  author_id  INTEGER  primary key #1, not null
+  title      TEXT     primary key #2, not null
+  price      INTEGER  default 0
+  label      TEXT     generated
+  foreign key (author_id) -> authors(id) on delete cascade
+  index books_by_length (<expression>)
+  index books_by_price (price desc) partial
+  index books_by_title (title collate NOCASE)
+
+table notes (virtual)
+  body
+
+table settings (strict)
+  key    TEXT  primary key, not null
+  value  ANY
+
+view cheap_books
+trigger authors_gone on authors
+
+4 tables, 1 view, 1 trigger

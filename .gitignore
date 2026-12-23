@@ -1,0 +1,4 @@
+schemascope
+schemascope.exe
+*.o
+.vscode/
