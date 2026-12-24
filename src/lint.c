@@ -18,6 +18,7 @@ typedef struct {
     const LintOptions *options;
     Json json;
     int count, ignored;
+    int broken; /* keys found to be unusable, ignored ones too */
 } Report;
 
 /* Is "rule" or "table:rule" among the ones to leave out? */
@@ -39,6 +40,8 @@ static int is_ignored(const LintOptions *o, const char *table,
 static void problem(Report *r, const char *rule, const char *table,
                     const char *where, const char *format, ...)
 {
+    r->broken += !strcmp(rule, "key-mismatch") ||
+                 !strcmp(rule, "missing-column");
     if (is_ignored(r->options, table, rule)) {
         r->ignored++;
         return;
@@ -120,7 +123,33 @@ static int is_unique_key(const Table *t, char **names, int n)
     return 0;
 }
 
-/* Would SQLite answer "foreign key mismatch" for this key? */
+/* The tables and indexes made again, to ask SQLite about them. NULL when this
+ * SQLite cannot, for want of a module or a function. */
+static sqlite3 *rebuilt(const Schema *s)
+{
+    char *why = NULL;
+    sqlite3 *db = schema_rebuild(s, 0, &why);
+    free(why);
+    return db;
+}
+
+/* Does SQLite call a key of the table, or any key when `table` is NULL, a
+ * mismatch? It goes by rules such as the collation of the parent's index. */
+static int sqlite_mismatch(sqlite3 *db, const char *table)
+{
+    char *sql = table ? sqlite3_mprintf("PRAGMA foreign_key_check(%Q)", table)
+                      : sqlite3_mprintf("PRAGMA foreign_key_check");
+    char *error = NULL;
+    int found = sql &&
+                sqlite3_exec(db, sql, NULL, NULL, &error) != SQLITE_OK &&
+                error && strstr(error, "foreign key mismatch") != NULL;
+    sqlite3_free(error);
+    sqlite3_free(sql);
+    return found;
+}
+
+/* Would SQLite answer "foreign key mismatch" for this key? This goes by the
+ * columns alone, to say which key it is. */
 static int is_mismatch(const Table *parent, const ForeignKey *fk)
 {
     if (parent->is_virtual)
@@ -132,6 +161,12 @@ static int is_mismatch(const Table *parent, const ForeignKey *fk)
 
 int schema_has_key_mismatch(const Schema *s)
 {
+    sqlite3 *db = rebuilt(s);
+    if (db) {
+        int found = sqlite_mismatch(db, NULL);
+        sqlite3_close(db);
+        return found;
+    }
     for (int i = 0; i < s->ntables; i++)
         for (int j = 0; j < s->tables[i].nkeys; j++) {
             const ForeignKey *fk = &s->tables[i].keys[j];
@@ -438,6 +473,7 @@ int cmd_lint(const Schema *s, const LintOptions *options)
         json_open(&r.json, NULL, '{');
         json_open(&r.json, "problems", '[');
     }
+    sqlite3 *db = rebuilt(s);
     for (int i = 0; i < s->ntables; i++) {
         const Table *t = &s->tables[i];
         if (t->is_virtual)
@@ -446,10 +482,18 @@ int cmd_lint(const Schema *s, const LintOptions *options)
             problem(&r, "no-primary-key", t->name, t->name, "no primary key");
         check_columns(&r, t);
         check_quoted(&r, t);
+        int broken = r.broken;
         for (int j = 0; j < t->nkeys; j++)
             check_key(&r, s, t, &t->keys[j]);
+        /* a reason that the columns alone do not show */
+        if (db && t->nkeys && r.broken == broken && sqlite_mismatch(db, t->name))
+            problem(&r, "key-mismatch", t->name, t->name,
+                    "SQLite reports \"foreign key mismatch\" for one of its "
+                    "keys: check the collation and columns of the key it "
+                    "refers to");
         check_indexes(&r, t);
     }
+    sqlite3_close(db);
 
     if (options->json) {
         json_close(&r.json, ']');

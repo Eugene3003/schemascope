@@ -14,6 +14,12 @@ fail() {
     failed=$((failed + 1))
 }
 
+# a sqlite3 shell of your choosing: some systems have one without full-text
+# search first in the PATH
+if [ -n "${SQLITE3:-}" ]; then
+    sqlite3() { "$SQLITE3" "$@"; }
+fi
+
 # run <expected exit code> <arguments...>    the output goes to $tmp/out
 run() {
     want=$1
@@ -43,7 +49,7 @@ contains "no problems found"
 run 1 lint rules.sql
 same_as expected/rules.txt
 run 1 lint rules.sql --ignore quoted-string --ignore items:key-type
-contains "2 problems, 4 ignored"
+contains "5 problems, 4 ignored"
 run 2 lint rules.sql --ignore no-such-rule
 contains "there is no rule no-such-rule"
 
@@ -288,6 +294,12 @@ SQL
     apply mm.db loose.sql
     grep -q "foreign keys are not checked" step.sql || fail "no word about the unchecked keys"
     is mm.db "SELECT count(*) FROM c" 1
+
+    # a key that only SQLite's own rules call a mismatch
+    echo "CREATE TABLE p(a, b, PRIMARY KEY (a, b, b)); CREATE TABLE c(x, y, FOREIGN KEY (x, y) REFERENCES p);" > twice_pk.sql
+    sqlite3 twice.db "CREATE TABLE unrelated(z)"
+    apply twice.db twice_pk.sql
+    grep -q "foreign keys are not checked" step.sql || fail "no word about the unchecked keys"
 
     # changes that alter what is stored are announced
     echo "CREATE TABLE t(code TEXT, total INTEGER);" > type_old.sql

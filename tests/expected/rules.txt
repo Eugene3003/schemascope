@@ -4,4 +4,7 @@ items: "new" in an expression is text only by a quirk of SQLite: write it in sin
 items: "used" in an expression is text only by a quirk of SQLite: write it in single quotes [quoted-string]
 items(code): INTEGER items.code refers to TEXT codes.code, so they compare in surprising ways [key-type]
 items(owner): ON DELETE SET NULL cannot work, because items.owner is NOT NULL [key-action]
-6 problems
+uses: no primary key [no-primary-key]
+uses: SQLite reports "foreign key mismatch" for one of its keys: check the collation and columns of the key it refers to [key-mismatch]
+words: no primary key [no-primary-key]
+9 problems
